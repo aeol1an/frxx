@@ -1,6 +1,7 @@
 #include <frxx/proc/algs/bootstrapDPSD.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -78,35 +79,45 @@ struct RollingPower {
 
 // Small Eigen bin groups keep windowing and accumulation in registers.
 // Coefficients still come from windows.cpp; Radius selects only the short formula.
+template <int Radius>
+using SpectrumRefs = std::array<const frxx::eigen::Array1D<std::complex<double>>*,
+    2 * Radius + 1>;
+
 template <int Radius, int Count>
 EIGEN_STRONG_INLINE void accumulate_windowed_bin_group(
-    const frxx::eigen::Array1D<std::complex<double>>& zH,
-    const frxx::eigen::Array1D<std::complex<double>>& zV,
+    const SpectrumRefs<Radius>& zH,
+    const SpectrumRefs<Radius>& zV,
     frxx::eigen::ConstArray1DRef<double> coefficients,
-    i64 first, double scaleH, double scaleV, SingleSpectrumResult& result
+    i64 first, i64 stride, double scaleH, double scaleV, SingleSpectrumResult& result
 ) {
     // Real-valued packets cover multiple bins on both ARM and x86 SIMD.
     using BinGroup = Eigen::Array<double, Count, 1>;
-    auto windowed = [&](const auto& z) -> BinGroup {
-        BinGroup values = coefficients(Radius) * z.template segment<Count>(first);
+    auto windowed = [&](const auto& z, const auto& part) -> BinGroup {
+        BinGroup values = coefficients(Radius) *
+            part(*z[Radius]).template segment<Count>(first);
         if constexpr (Radius >= 1) {
             values += coefficients(Radius + 1) *
-                (z.template segment<Count>(first - 1) + z.template segment<Count>(first + 1));
+                (part(*z[Radius - 1]).template segment<Count>(first - stride) +
+                 part(*z[Radius + 1]).template segment<Count>(first + stride));
         }
         if constexpr (Radius >= 2) {
             values += coefficients(Radius + 2) *
-                (z.template segment<Count>(first - 2) + z.template segment<Count>(first + 2));
+                (part(*z[Radius - 2]).template segment<Count>(first - 2 * stride) +
+                 part(*z[Radius + 2]).template segment<Count>(first + 2 * stride));
         }
         if constexpr (Radius >= 3) {
             values += coefficients(Radius + 3) *
-                (z.template segment<Count>(first - 3) + z.template segment<Count>(first + 3));
+                (part(*z[Radius - 3]).template segment<Count>(first - 3 * stride) +
+                 part(*z[Radius + 3]).template segment<Count>(first + 3 * stride));
         }
         return values;
     };
-    const BinGroup hr = windowed(zH.real()) * scaleH;
-    const BinGroup hi = windowed(zH.imag()) * scaleH;
-    const BinGroup vr = windowed(zV.real()) * scaleV;
-    const BinGroup vi = windowed(zV.imag()) * scaleV;
+    const auto real = [](const auto& z) { return z.real(); };
+    const auto imag = [](const auto& z) { return z.imag(); };
+    const BinGroup hr = windowed(zH, real) * scaleH;
+    const BinGroup hi = windowed(zH, imag) * scaleH;
+    const BinGroup vr = windowed(zV, real) * scaleV;
+    const BinGroup vi = windowed(zV, imag) * scaleV;
     result.SHi.template segment<Count>(first) += hr.square() + hi.square();
     result.SVi.template segment<Count>(first) += vr.square() + vi.square();
     Eigen::Array<std::complex<double>, Count, 1> cross;
@@ -120,14 +131,14 @@ EIGEN_STRONG_INLINE void accumulate_window_edge(
     const frxx::eigen::Array1D<std::complex<double>>& zH,
     const frxx::eigen::Array1D<std::complex<double>>& zV,
     frxx::eigen::ConstArray1DRef<double> coefficients,
-    i64 j, double scaleH, double scaleV, SingleSpectrumResult& result
+    i64 j, i64 stride, double scaleH, double scaleV, SingleSpectrumResult& result
 ) {
     const i64 M = zH.size();
     std::complex<double> zh{0.0, 0.0}, zv{0.0, 0.0};
-    if (M <= 2 * Radius) {
+    if (M <= 2 * Radius * stride) {
         // Preserve summation order for degenerate short windows and repeated bins.
         for (int q = 0; q < 2 * Radius + 1; ++q) {
-            i64 bin = (j - (q - Radius)) % M;
+            i64 bin = (j - (q - Radius) * stride) % M;
             if (bin < 0) bin += M;
             zh += coefficients(q) * zH(bin);
             zv += coefficients(q) * zV(bin);
@@ -136,8 +147,8 @@ EIGEN_STRONG_INLINE void accumulate_window_edge(
         zh = coefficients(Radius) * zH(j);
         zv = coefficients(Radius) * zV(j);
         for (int q = 1; q <= Radius; ++q) {
-            const i64 left = ((j - q) % M + M) % M;
-            const i64 right = (j + q) % M;
+            const i64 left = ((j - q * stride) % M + M) % M;
+            const i64 right = (j + q * stride) % M;
             zh += coefficients(Radius + q) * (zH(left) + zH(right));
             zv += coefficients(Radius + q) * (zV(left) + zV(right));
         }
@@ -163,7 +174,7 @@ SingleSpectrumResult compute_all_sdft_impl(
     frxx::eigen::ConstArray1DRef<std::complex<double>> XV,
     frxx::eigen::ConstArray1DRef<double> w,
     frxx::eigen::ConstArray1DRef<double> coefficients,
-    i64 M,
+    i64 M, i64 NFT,
     double R0H,
     double R0V
 ) {
@@ -172,23 +183,42 @@ SingleSpectrumResult compute_all_sdft_impl(
         XH.head(M).cast<std::complex<float>>();
     const frxx::eigen::Array1D<std::complex<float>> firstV =
         XV.head(M).cast<std::complex<float>>();
-    frxx::utils::sdft::SDFT<> planH(firstH);
-    frxx::utils::sdft::SDFT<> planV(firstV);
-    // Borrow each plan's reusable buffer; no spectrum allocation/copy per slide.
-    const auto& zH = planH.spectrum_view();
-    const auto& zV = planV.spectrum_view();
+    using Plan = frxx::utils::sdft::SDFT<>;
+    const bool integer_stride = NFT % M == 0;
+    const i64 stride = integer_stride ? NFT / M : 0;
+    // Integer ratios share one grid. Fractional ratios evaluate the needed
+    // frequencies on shifted grids, so windowing never needs interpolation.
+    const int plan_count = integer_stride ? 1 : 2 * Radius + 1;
+    std::vector<Plan> plansH, plansV;
+    plansH.reserve(plan_count);
+    plansV.reserve(plan_count);
+    for (int i = 0; i < plan_count; ++i) {
+        const int harmonic = integer_stride ? 0 : i - Radius;
+        plansH.emplace_back(firstH, NFT, harmonic);
+        plansV.emplace_back(firstV, NFT, harmonic);
+    }
+    SpectrumRefs<Radius> zH, zV;
+    for (int i = 0; i < 2 * Radius + 1; ++i) {
+        const int plan = integer_stride ? 0 : i;
+        zH[i] = &plansH[plan].spectrum_view();
+        zV[i] = &plansV[plan].spectrum_view();
+    }
     const i64 B = XH.size() - M + 1;
     const double norm = w.square().sum() * static_cast<double>(B);
     SingleSpectrumResult result{
-        frxx::eigen::Array1D<double>::Zero(M),
-        frxx::eigen::Array1D<double>::Zero(M),
-        frxx::eigen::Array1D<std::complex<double>>::Zero(M)};
+        frxx::eigen::Array1D<double>::Zero(NFT),
+        frxx::eigen::Array1D<double>::Zero(NFT),
+        frxx::eigen::Array1D<std::complex<double>>::Zero(NFT)};
 
     RollingPower powerH, powerV;
     for (i64 start = 0; start < B; ++start) {
         if (start > 0) {
-            planH.advance(static_cast<std::complex<float>>(XH(start + M - 1)));
-            planV.advance(static_cast<std::complex<float>>(XV(start + M - 1)));
+            const auto incomingH = static_cast<std::complex<float>>(XH(start + M - 1));
+            const auto incomingV = static_cast<std::complex<float>>(XV(start + M - 1));
+            for (int i = 0; i < plan_count; ++i) {
+                plansH[i].advance(incomingH);
+                plansV[i].advance(incomingV);
+            }
         }
         // Sum once, then replace just the outgoing/incoming sample powers.
         // Rebase once per M slides to bound drift on longer streams.
@@ -212,25 +242,30 @@ SingleSpectrumResult compute_all_sdft_impl(
 
         // Only the edges need circular neighbor lookup. Tiny spectra use that
         // path throughout so repeated neighbors remain correct when M < taps.
-        if (M <= 2 * Radius) {
-            for (i64 j = 0; j < M; ++j) {
-                accumulate_window_edge<Radius>(zH, zV, coefficients, j, scaleH, scaleV, result);
+        const i64 edge = Radius * stride;
+        if (NFT <= 2 * edge) {
+            for (i64 j = 0; j < NFT; ++j) {
+                accumulate_window_edge<Radius>(*zH[Radius], *zV[Radius],
+                    coefficients, j, stride, scaleH, scaleV, result);
             }
         } else {
-            for (i64 j = 0; j < Radius; ++j) {
-                accumulate_window_edge<Radius>(zH, zV, coefficients, j, scaleH, scaleV, result);
+            for (i64 j = 0; j < edge; ++j) {
+                accumulate_window_edge<Radius>(*zH[Radius], *zV[Radius],
+                    coefficients, j, stride, scaleH, scaleV, result);
             }
             constexpr int binsPerGroup = 8;
-            i64 j = Radius;
-            for (; j + binsPerGroup <= M - Radius; j += binsPerGroup) {
+            i64 j = edge;
+            for (; j + binsPerGroup <= NFT - edge; j += binsPerGroup) {
                 accumulate_windowed_bin_group<Radius, binsPerGroup>(
-                    zH, zV, coefficients, j, scaleH, scaleV, result);
+                    zH, zV, coefficients, j, stride, scaleH, scaleV, result);
             }
-            for (; j < M - Radius; ++j) {
-                accumulate_windowed_bin_group<Radius, 1>(zH, zV, coefficients, j, scaleH, scaleV, result);
+            for (; j < NFT - edge; ++j) {
+                accumulate_windowed_bin_group<Radius, 1>(
+                    zH, zV, coefficients, j, stride, scaleH, scaleV, result);
             }
-            for (; j < M; ++j) {
-                accumulate_window_edge<Radius>(zH, zV, coefficients, j, scaleH, scaleV, result);
+            for (; j < NFT; ++j) {
+                accumulate_window_edge<Radius>(*zH[Radius], *zV[Radius],
+                    coefficients, j, stride, scaleH, scaleV, result);
             }
         }
     }
@@ -249,14 +284,14 @@ SingleSpectrumResult compute_all_sdft(
     frxx::eigen::ConstArray1DRef<std::complex<double>> XV,
     frxx::eigen::ConstArray1DRef<double> w,
     frxx::eigen::ConstArray1DRef<double> coefficients,
-    i64 M, double R0H, double R0V
+    i64 M, i64 NFT, double R0H, double R0V
 ) {
     // Select once per spectrum, outside the slide and frequency loops.
     switch (coefficients.size()) {
-        case 1: return compute_all_sdft_impl<0>(XH, XV, w, coefficients, M, R0H, R0V);
-        case 3: return compute_all_sdft_impl<1>(XH, XV, w, coefficients, M, R0H, R0V);
-        case 5: return compute_all_sdft_impl<2>(XH, XV, w, coefficients, M, R0H, R0V);
-        case 7: return compute_all_sdft_impl<3>(XH, XV, w, coefficients, M, R0H, R0V);
+        case 1: return compute_all_sdft_impl<0>(XH, XV, w, coefficients, M, NFT, R0H, R0V);
+        case 3: return compute_all_sdft_impl<1>(XH, XV, w, coefficients, M, NFT, R0H, R0V);
+        case 5: return compute_all_sdft_impl<2>(XH, XV, w, coefficients, M, NFT, R0H, R0V);
+        case 7: return compute_all_sdft_impl<3>(XH, XV, w, coefficients, M, NFT, R0H, R0V);
         default: throw std::invalid_argument("unsupported SDFT window kernel length");
     }
 }
@@ -379,8 +414,8 @@ SingleSpectrumResult compute_single_spectrum(
         nBootstraps, nPossibleBootstraps);
     const i64 B = bootstrapSetup.B;
 
-    if (bootstrapSetup.allBootstraps && NFT == M && sdftCoefficients.size() > 0) {
-        return compute_all_sdft(XH, XV, w, sdftCoefficients, M, R0H, R0V);
+    if (bootstrapSetup.allBootstraps && NFT >= M && sdftCoefficients.size() > 0) {
+        return compute_all_sdft(XH, XV, w, sdftCoefficients, M, NFT, R0H, R0V);
     }
 
     // Fused: bootstrap + R0 + rescale + window in one parallel loop
@@ -573,10 +608,10 @@ ProcessRayResult processRay_S(
         NFT = M;
     }
 
-    // The short cosine kernels are exact on the M-point grid. Retain FFTs for
-    // zero padding/truncation and random bootstrap sampling.
+    // Use short cosine kernels on integer or shifted frequency grids. Retain
+    // FFTs for truncation and random bootstrap sampling.
     frxx::eigen::Array1D<double> sdftCoefficients;
-    if (nBootstraps == 0 && NFT == M) {
+    if (nBootstraps == 0 && NFT >= M) {
         sdftCoefficients = resolve_window_coefficients(window);
     }
     auto spectra = compute_multiple_spectra(

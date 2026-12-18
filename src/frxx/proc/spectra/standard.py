@@ -18,6 +18,10 @@ import warnings
 
 import threading
 
+# Upper limit on concurrent CUDA SDFT rays. Actual concurrency starts at one
+# and adapts to measured peak VRAM usage. FFT bootstrapping and MPS stay exclusive.
+torch_sdft_semaphore_slots = 4
+
 def _processRay(
 	iqh, iqv, 
 	pulseBoundaries, azIncreasing, 
@@ -64,7 +68,7 @@ def processRays(
 	naz = len(pulseBoundaries)
 	nr = iqh.shape[0]
 	iranges = np.array([0, nr - 1], dtype=np.int64)
-	nf = [
+	nf = [NFT] * naz if NFT > 1 else [
 		algs.res.subsetIQcpp(
 			iqh, az, naz, azIncreasing, 
 			pulseBoundaries, iranges, swathPulses, 
@@ -226,7 +230,8 @@ def calculatePPIDPSD(
 	s.setNoisedB(iq.N0)
 	s.setSNRThreshold(SNRthresholddB)
 	s.setBeamSpec(*bs)
-	s.setFourierSpec(None, None, None, nBootstraps)
+	s.setFourierSpec(swathPulses if swathPulses > 0 else None,
+		NFT if NFT > 0 else None, None, nBootstraps)
 	s.setPulseBoundaries(pulseBoundaries)
 
 	s.setMask(mask, "True if SNR below threshold or linear PSDs, ZDR below 0.")

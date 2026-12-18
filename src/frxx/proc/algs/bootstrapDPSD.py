@@ -47,7 +47,189 @@ else:
     )
 
 import threading
-_thread_lock = threading.Lock()
+from collections import deque
+from contextlib import contextmanager
+
+# An adaptive semaphore for SDFT rays, with exclusive access for the more
+# memory-intensive FFT bootstrap path. Memory statistics are measured over
+# groups of overlapping rays, never reset while rays on that device are active.
+_gpu_condition = threading.Condition()
+_active_sdft_rays = 0
+_exclusive_gpu_active = False
+_exclusive_gpu_waiters = 0
+_sdft_memory_budgets = {}
+_gpu_memory_fraction = 0.75
+_gpu_memory_margin = 1.15
+
+
+def _sdft_memory_estimate(NK, M, NFT, window):
+    grids = (1, 3, 3, 5, 7)[window] if NFT % M else 1
+    ray_bytes = NK * NFT * 2 * 8  # H and V complex64
+    # Bound the running SDFT state, eager arithmetic temporaries, result
+    # tensors and extended I/Q storage. Measured peaks refine this estimate.
+    estimated_bytes = (8 * grids + 6) * ray_bytes + NK * M * 2 * 2 * 8
+    return estimated_bytes, (grids, NFT != M)
+
+
+class _SDFTMemoryBudget:
+    """Adaptive CUDA admission state, accessed under _gpu_condition."""
+
+    def __init__(self):
+        self.target = 1
+        self.active = 0
+        self.history = deque(maxlen=8)
+
+    @staticmethod
+    def available(cuda, device):
+        free, _ = cuda.mem_get_info(device)
+        allocated = cuda.memory_allocated(device)
+        # PyTorch's unused cached blocks are also available to this process.
+        cached = max(0, cuda.memory_reserved(device) - allocated)
+        return free + cached
+
+    def predict(self, estimate, mode):
+        ratios = [peak / estimated
+                  for sample_mode, peak, estimated, _ in self.history
+                  if sample_mode == mode and peak > 0]
+        return estimate * max(ratios, default=1.0) * _gpu_memory_margin
+
+    def can_admit(self, cuda, device, estimate, mode, slots):
+        if self.active == 0:
+            # Always permit an isolated attempt. Otherwise a ray larger than
+            # the estimated budget could wait forever with nobody to release.
+            return True
+        if self.draining or self.active >= min(self.target, slots):
+            return False
+        occupied = max(0, cuda.memory_allocated(device) - self.baseline)
+        outstanding = max(0, self.reserved - occupied)
+        fits = (outstanding + self.predict(estimate, mode) <=
+                _gpu_memory_fraction * self.available(cuda, device))
+        if not fits:
+            self.limited = True
+        return fits
+
+    def admit(self, cuda, device, estimate, mode, slots):
+        if self.active == 0:
+            self.target = min(self.target, slots)
+            self.baseline = cuda.memory_allocated(device)
+            self.budget = _gpu_memory_fraction * self.available(cuda, device)
+            cuda.reset_peak_memory_stats(device)
+            self.reserved = 0
+            self.estimated = 0
+            self.admitted = 0
+            self.mode = mode
+            self.draining = False
+            self.failed = False
+            self.limited = False
+        if self.mode != mode:
+            self.mode = None
+        self.reserved += self.predict(estimate, mode)
+        self.estimated += estimate
+        self.admitted += 1
+        self.active += 1
+
+    def release(self, cuda, device, failed, oom, slots):
+        self.active -= 1
+        # Drain this group before admitting new rays so that its aggregate
+        # peak and concurrency are known, even with different ray durations.
+        self.draining = True
+        self.failed |= failed
+        if oom:
+            self.target = 1
+        if self.active or self.failed:
+            return
+        peak = max(0, cuda.max_memory_allocated(device) - self.baseline)
+        self.history.append((self.mode, peak, self.estimated, self.admitted))
+        if peak * _gpu_memory_margin > self.budget:
+            self.target = max(1, min(self.target, self.admitted) - 1)
+        elif self.limited:
+            self.target = min(self.target, self.admitted)
+        elif self.admitted >= self.target and (
+            peak * (1 + 1 / self.admitted) * _gpu_memory_margin <= self.budget
+        ):
+            self.target = min(slots, self.target + 1)
+
+
+class _RetrySDFTRay(Exception):
+    """A concurrent CUDA ray ran out of memory and should retry alone."""
+
+
+def _sdft_slot_limit():
+    from ..spectra import standard
+    slots = operator.index(standard.torch_sdft_semaphore_slots)
+    if slots < 1:
+        raise ValueError("torch_sdft_semaphore_slots must be a positive integer")
+    return slots
+
+
+@contextmanager
+def _gpu_ray_slot(shared, torch=None, device=None, estimate=0, mode=None):
+    global _active_sdft_rays, _exclusive_gpu_active, _exclusive_gpu_waiters
+    state = None
+    with _gpu_condition:
+        if shared:
+            cuda = torch.cuda
+            device_index = device.index if device.index is not None else cuda.current_device()
+            state = _sdft_memory_budgets.setdefault(device_index, _SDFTMemoryBudget())
+            _gpu_condition.wait_for(lambda:
+                not _exclusive_gpu_active and _exclusive_gpu_waiters == 0 and
+                state.can_admit(cuda, device, estimate, mode, _sdft_slot_limit()))
+            slots = _sdft_slot_limit()
+            state.admit(cuda, device, estimate, mode, slots)
+            _active_sdft_rays += 1
+        else:
+            _exclusive_gpu_waiters += 1
+            try:
+                _gpu_condition.wait_for(lambda:
+                    not _exclusive_gpu_active and _active_sdft_rays == 0)
+                _exclusive_gpu_active = True
+            finally:
+                _exclusive_gpu_waiters -= 1
+                _gpu_condition.notify_all()
+    failed = False
+    oom = False
+    try:
+        yield
+    except BaseException as exc:
+        failed = True
+        if shared and isinstance(exc, torch.cuda.OutOfMemoryError):
+            oom = True
+            with _gpu_condition:
+                state.draining = True
+                state.target = 1
+                retry = state.admitted > 1
+            if retry:
+                raise _RetrySDFTRay() from None
+        raise
+    finally:
+        with _gpu_condition:
+            try:
+                if shared:
+                    _active_sdft_rays -= 1
+                    state.release(cuda, device, failed, oom, slots)
+                else:
+                    _exclusive_gpu_active = False
+            finally:
+                _gpu_condition.notify_all()
+
+
+@contextmanager
+def _gpu_ray_access(torch, device, use_sdft, estimate, mode, retry_alone=False):
+    shared = device.type == "cuda" and use_sdft and not retry_alone
+    with _gpu_ray_slot(shared, torch, device, estimate, mode):
+        if not shared:
+            if retry_alone:
+                torch.cuda.empty_cache()
+            yield
+            return
+        stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(stream):
+            try:
+                yield
+            finally:
+                # Wait for this ray only, including on exceptions, before
+                # returning its slot to another GPU task.
+                stream.synchronize()
 
 def _add_power_torch(total, correction, value):
     """Compensated signed power addition, also when a strong sample leaves."""
@@ -77,12 +259,13 @@ def _initial_power_torch(XH, XV, start, M):
     return total.squeeze(-1), correction.squeeze(-1), nonzero
 
 
-def _accumulate_sdft_torch(XH, XV, R0H, R0V, window, M):
+def _accumulate_sdft_torch(XH, XV, R0H, R0V, window, M, NFT=None):
     """Sum all starts using rectangular modulated state and output windowing.
 
     Like sdft.hpp, seed with one FFT and use periodic phase lookup plus
     compensated integration. No windowed/scaled output feeds back into state.
-    Storage grows with gates and pulses, without a bootstrap dimension.
+    With padding, use integer-stride convolution or shifted frequency grids.
+    Storage grows with gates and FFT length, without a bootstrap dimension.
     """
     import torch
     from ...utils import windows as wn
@@ -95,42 +278,74 @@ def _accumulate_sdft_torch(XH, XV, R0H, R0V, window, M):
         wn.blackman_nuttall_sdft_coefficients,
     )
     coefficients = coefficient_functions[window]()
+    if NFT is None:
+        NFT = M
+    if NFT < M:
+        raise ValueError("SDFT FFT length must be at least the pulse count")
+    half = len(coefficients) // 2
+    fractional = NFT % M != 0 and half != 0
+    stride = NFT // M
     original_power = torch.stack((R0H, R0V))
     # Stack only the initial blocks, without duplicating both extended signals.
-    accumulator = torch.fft.fft(torch.stack((XH[:, :M], XV[:, :M])), dim=-1)
+    initial = torch.stack((XH[:, :M], XV[:, :M]))
+    if fractional:
+        harmonics = np.arange(-half, half + 1)[:, None]
+        harmonic_table = torch.tensor(
+            np.exp(-2j * np.pi * harmonics * np.arange(M) / M).astype(np.complex64),
+            dtype=XH.dtype, device=XH.device)
+        initial = initial.unsqueeze(0) * harmonic_table[:, None, None, :]
+    accumulator = torch.fft.fft(initial, n=NFT, dim=-1)
+    del initial
     compensation = torch.zeros_like(accumulator)
     rectangular = accumulator
 
     # Build the bounded phase table once in double on the host, then transfer
     # float32 components. MPS need not support float64 or complex indexing.
-    table = np.exp(-2j * np.pi * np.arange(M) / M).astype(np.complex64)
+    table = np.exp(-2j * np.pi * np.arange(NFT) / NFT).astype(np.complex64)
     table_real = torch.tensor(table.real, dtype=XH.real.dtype, device=XH.device)
     table_imag = torch.tensor(table.imag, dtype=XH.real.dtype, device=XH.device)
-    bins = torch.arange(M, device=XH.device)
+    bins = torch.arange(NFT, device=XH.device)
     phase = torch.zeros_like(bins)
-    modulation = accumulator.new_ones(M)
+    modulation = accumulator.new_ones(NFT)
+    if NFT != M:
+        incoming_phase = (bins * M) % NFT
+        incoming_twiddle = torch.complex(table_real[incoming_phase],
+                                         table_imag[incoming_phase])
 
-    SH = torch.zeros_like(accumulator[0].real)
+    center = accumulator[half] if fractional else accumulator
+    SH = torch.zeros_like(center[0].real)
     SV = torch.zeros_like(SH)
-    SX = torch.zeros_like(accumulator[0])
-    half = len(coefficients) // 2
+    SX = torch.zeros_like(center[0])
+    del center
     for start in range(XH.shape[-1] - M + 1):
         if start:
-            delta = torch.stack((
-                XH[:, start + M - 1] - XH[:, start - 1],
-                XV[:, start + M - 1] - XV[:, start - 1],
-            ))
-            corrected = modulation * delta.unsqueeze(-1) - compensation
+            incoming = torch.stack((XH[:, start + M - 1], XV[:, start + M - 1]))
+            outgoing = torch.stack((XH[:, start - 1], XV[:, start - 1]))
+            if NFT == M:
+                delta = (incoming - outgoing).unsqueeze(-1)
+            else:
+                delta = incoming.unsqueeze(-1) * incoming_twiddle - outgoing.unsqueeze(-1)
+            corrected = modulation * delta - compensation
             updated = accumulator + corrected
             compensation = (updated - accumulator) - corrected
             accumulator = updated
-            phase = (phase + bins) % M
+            phase = (phase + bins) % NFT
             modulation = torch.complex(table_real[phase], table_imag[phase])
+            if fractional:
+                modulation = modulation * harmonic_table[:, start % M, None, None, None]
             rectangular = accumulator * modulation.conj()
 
-        windowed = torch.zeros_like(rectangular)
-        for j, coefficient in enumerate(coefficients):
-            windowed += float(coefficient) * torch.roll(rectangular, j - half, dims=-1)
+        if fractional:
+            windowed = float(coefficients[half]) * rectangular[half]
+            for j in range(1, half + 1):
+                windowed += float(coefficients[half + j]) * (
+                    rectangular[half - j] + rectangular[half + j])
+        else:
+            windowed = float(coefficients[half]) * rectangular
+            for j in range(1, half + 1):
+                windowed += float(coefficients[half + j]) * (
+                    torch.roll(rectangular, j * stride, dims=-1) +
+                    torch.roll(rectangular, -j * stride, dims=-1))
 
         # Keep running sums per polarization/gate, not an M-sample scan per slide.
         # Rebase once per M slides; no device-to-host synchronization is needed.
@@ -168,8 +383,19 @@ def processRay_S_torch(
 
     Accepts numpy arrays, returns numpy arrays.
     Runs entirely in float32/complex64 on the target GPU device.
-    Zero bootstraps use SDFT when NFT equals the pulse count; otherwise use FFT.
+    Zero bootstraps use SDFT for unpadded and zero-padded spectra.
+    Random bootstraps and truncation use FFT.
     """
+    try:
+        return _processRay_S_torch(iqh, iqv, window, nBootstraps, K, NFT)
+    except _RetrySDFTRay:
+        # Leave the exception handler first so that its traceback and GPU
+        # tensors are released before the exclusive retry.
+        pass
+    return _processRay_S_torch(iqh, iqv, window, nBootstraps, K, NFT, retry_alone=True)
+
+
+def _processRay_S_torch(iqh, iqv, window, nBootstraps, K, NFT, retry_alone=False):
     nBootstraps = operator.index(nBootstraps)
     if nBootstraps < 0:
         raise ValueError("nBootstraps must be nonnegative")
@@ -199,7 +425,9 @@ def processRay_S_torch(
         NFT = M
     global allocation_count
 
-    with _thread_lock:
+    use_sdft = nBootstraps == 0 and NFT >= M
+    estimate, mode = _sdft_memory_estimate(NK, M, NFT, window) if use_sdft else (0, None)
+    def calculate_ray(nBootstraps):
         # --- Move inputs to device ---
         VH = torch.from_numpy(iqh).to(dtype=cdtype, device=device)
         VV = torch.from_numpy(iqv).to(dtype=cdtype, device=device)
@@ -265,9 +493,9 @@ def processRay_S_torch(
         R0V = torch.mean(torch.abs(XV[:, middleStart:middleStart + M]) ** 2, dim=1)  # (NK,)
 
         # --- Accumulate spectra across bootstraps ---
-        if allBootstraps and NFT == M:
+        if allBootstraps and NFT >= M:
             SH_acc, SV_acc, SX_acc = _accumulate_sdft_torch(
-                XH, XV, R0H, R0V, window, M)
+                XH, XV, R0H, R0V, window, M, NFT)
         else:
             SH_acc = torch.zeros((NK, NFT), dtype=fdtype, device=device)
             SV_acc = torch.zeros((NK, NFT), dtype=fdtype, device=device)
@@ -285,7 +513,8 @@ def processRay_S_torch(
 
             # Peak storage per bootstrap: two sample blocks and three spectra.
             bytes_per_unit = NK * (2 * M * 8 + 3 * NFT * 8 + 8)
-            bootstrap_batch = max(1, int((free_mem * 0.75) / (bytes_per_unit * 1.15)))
+            bootstrap_batch = max(1, int((free_mem * _gpu_memory_fraction) /
+                                         (bytes_per_unit * _gpu_memory_margin)))
             bootstrap_batch = min(bootstrap_batch, nBootstraps)
 
             for batch_start in range(0, nBootstraps, bootstrap_batch):
@@ -381,7 +610,7 @@ def processRay_S_torch(
         szdr_db = (10 * torch.log10(sZDR)).cpu().numpy()
         rhohv = sRHOHV.cpu().numpy()
 
-        # Explicitly free ALL GPU tensors before releasing the lock
+        # Release the main GPU tensors before returning the CPU results.
         del XH, XV, SH_acc, SV_acc, SX_acc
         del SH_avg, SV_avg, SX_avg
         del PSDH, PSDV, sZDR, sRHOHV
@@ -389,7 +618,12 @@ def processRay_S_torch(
         del R0H, R0V, win
         #torch.cuda.empty_cache()
 
-    return psdh_db, psdv_db, szdr_db, rhohv
+        return psdh_db, psdv_db, szdr_db, rhohv
+
+    # The nested function's GPU tensors go out of scope before its admission
+    # slot is released, keeping the next group's memory baseline accurate.
+    with _gpu_ray_access(torch, device, use_sdft, estimate, mode, retry_alone):
+        return calculate_ray(nBootstraps)
 
 def processRay_S(
     iqh: np.ndarray,          # (NK, M) complex64

@@ -52,7 +52,7 @@ MultipleSpectraResult computeMultipleSpectra(
 
 /// Calculate PSDH, PSDV, spectral ZDR, and spectral RHOHV for one ray.
 /// Window IDs: 0 rectangular, 1 Hann, 2 Hamming, 3 Blackman, 4 Blackman-Nuttall.
-/// With nBootstraps == 0 and NFT equal to the pulse count (including its default),
+/// With nBootstraps == 0 and NFT at least the pulse count (including its default),
 /// use SDFT to evaluate all starts. Other cases use the FFT bootstrap path.
 ProcessRayResult processRay_S(
     frxx::eigen::ConstArray2DRef<std::complex<float>> iqh,
