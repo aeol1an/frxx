@@ -1,5 +1,6 @@
 import numpy as np
 import xarray as xr
+import dask.array as da
 
 from pathlib import Path
 import json
@@ -12,7 +13,46 @@ import warnings
 from datetime import datetime
 
 from ..utils import pathUtils, SourceFile, cfUtils
-from .frxxData import _FILL_VALUES, frxxData
+from .frxxData import _FILL_VALUES, _apply_mask, frxxData
+
+_IQ_DIMS = ("pol", "range", "time", "iqdim")
+
+
+def readIQFragments(fragments, *, dtype: str):
+	"""Read selected inclusive pulse ranges from other frxx IQ files."""
+	from ..io import frxxDataFromFile
+
+	def read(fragment):
+		path = pathUtils.jsonToPath(fragment["input"]["path"])
+		field = fragment["input"]["field"]
+		first, last = fragment["pulses"]
+		ds = frxxDataFromFile(path).ds
+		try:
+			if ds.attrs["frxx_data_type"] != "IQ" or field not in ds or ds[field].dims != _IQ_DIMS:
+				raise ValueError(f"{path} does not contain IQ field {field!r}.")
+			if not 0 <= first <= last < ds.sizes["time"]:
+				raise IndexError(f"IQ pulse range [{first}, {last}] is outside {path}.")
+			return ds[field].isel(time=slice(first, last + 1)).compute(scheduler="synchronous").values
+		finally:
+			ds.close()
+
+	if not fragments:
+		raise ValueError("An IQ field needs at least one source fragment.")
+	first = read(fragments[0])
+	if len(fragments) == 1:
+		return first
+	length = sum(last - start + 1 for start, last in (fragment["pulses"] for fragment in fragments))
+	result = np.empty((*first.shape[:2], length, first.shape[3]), dtype=dtype)
+	stop = first.shape[2]
+	result[:, :, :stop, :] = first
+	del first
+	for fragment in fragments[1:]:
+		pulses = read(fragment)
+		end = stop + pulses.shape[2]
+		result[:, :, stop:end, :] = pulses
+		stop = end
+	return result
+
 
 class IQ(frxxData):
 	def __init__(self, ds: xr.Dataset | None = None):
@@ -23,6 +63,7 @@ class IQ(frxxData):
 			"Zcal",
 			"Dcal",
 			"Pcal",
+			"mask",
 		]
 
 		self.requiredBools["iqdim"] = False
@@ -48,12 +89,15 @@ class IQ(frxxData):
 			self.requiredBools["iqdim"] = True
 
 		else:
-			self.ds = ds.copy(deep=False)
+			self._open_dataset(ds)
 			self.checkRequiredFields()
 			valid = self.validateSelf()
 			if not valid:
 				raise RuntimeError("Invalid frxxIQ format. See above.")
-			self.dataVars = json.loads(self.ds.attrs["data_vars"])
+			self.dataVars = [
+				name for name, field in self.ds.data_vars.items() if field.dims == _IQ_DIMS
+			]
+			self.ds.attrs["data_vars"] = json.dumps(self.dataVars)
 
 	def setCal(self, Zcal_db: Union[NDArray[np.floating], Sequence[float]], Dcal_db: float | None = None, Pcal_deg: float | None = None):
 		if not self.requiredBools["pol"]:
@@ -135,14 +179,27 @@ class IQ(frxxData):
 	def addDataField(self, name: str, data: NDArray, attrs, encoding):
 		if not all(self.requiredBools.values()):
 			raise ValueError("Set all IQ object variables.")
+		self._validate_output_names([name])
 
 		self.ds[name] = self._constructDataArray(
 			data = data,
-			dims = ["pol", "range", "time", "iqdim"],
+			dims = list(_IQ_DIMS),
 			attrs = attrs,
 			encoding = encoding
 		)
 		self._addDataVarToList(name)
+
+	def setMask(self, mask: NDArray[np.bool_] | da.Array, comment: str = ""):
+		"""Set a shared (range, time) or per-polarization validity mask."""
+		dims = ("range", "time") if mask.ndim == 2 else ("pol", "range", "time")
+		if mask.shape != tuple(self.ds.sizes[dim] for dim in dims):
+			raise ValueError("IQ mask must have shape (range, time) or (pol, range, time).")
+		self.ds["mask"] = self._constructDataArray(
+			data=mask.astype(bool, copy=False),
+			dims=list(dims),
+			attrs={"comment": "Boolean data mask. " + comment},
+			encoding={"dtype": "int8", "_FillValue": _FILL_VALUES["int8"]},
+		)
 
 	def constructFilename(self) -> str:
 		return super()._constructFilename("frxxIQ")
@@ -164,10 +221,6 @@ class IQ(frxxData):
 		attrs = ["source_files"]
 		self.requiredBools["source_file"] = self._checkAttrs(attrs)
 
-		#check data
-		# vars = ["iq"]
-		# self.requiredBools["data"] = self._checkVars(vars, False)
-
 	def validateSelf(self) -> bool:
 		base = super()._validateSelf()
 		if not base:
@@ -176,11 +229,39 @@ class IQ(frxxData):
 			return False
 		return True
 	
-	def concat(self, other: "IQ") -> "IQ":
-		merged = cfUtils.cfConcat(self.ds, other.ds, False)
+	def _concat_data(self, other: "IQ") -> xr.Dataset:
+		datasets = (self.ds, other.ds)
+		masks = [ds["mask"] for ds in datasets if "mask" in ds]
+		if not masks:
+			return cfUtils.cfConcat(*datasets)
 
-		selfSfJson = json.loads(self.ds.attrs["source_files"])
-		otherSfJson = json.loads(other.ds.attrs["source_files"])
+		per_pol = any("pol" in mask.dims for mask in masks)
+		inputs = []
+		for ds in datasets:
+			if "mask" in ds:
+				mask = ds["mask"]
+			else:
+				shape = (ds.sizes["range"], ds.sizes["time"])
+				mask = xr.DataArray(np.broadcast_to(True, shape), dims=("range", "time"))
+				mask.encoding = masks[0].encoding.copy()
+			if per_pol and "pol" not in mask.dims:
+				mask = mask.expand_dims(pol=ds["pol"])
+			inputs.append(ds.assign(mask=mask))
+		return cfUtils.cfConcat(*inputs)
+
+	def concat(self, other: "IQ") -> "IQ":
+		merged = self._concat_data(other)
+
+		def absolute_sources(iq):
+			sources = json.loads(iq.ds.attrs["source_files"])
+			for record in sources["files"]:
+				path = record["file"]
+				if path != "hardware" and not pathUtils.jsonToPath(path).is_absolute():
+					record["file"] = pathUtils.rebasePathJson(path, iq.ds.encoding.get("source"), None)
+			return sources
+
+		selfSfJson = absolute_sources(self)
+		otherSfJson = absolute_sources(other)
 
 		selfFiles = [SourceFile.makeFromJson(f) for f in selfSfJson["files"]]
 		otherFiles = [SourceFile.makeFromJson(f) for f in otherSfJson["files"]]
@@ -195,20 +276,17 @@ class IQ(frxxData):
 				fileToAdd.pathJson = cast(dict, fileToAdd.pathJson)
 				lastFile = selfFiles[-1]
 				if not lastFile.isHardware:
-					lastFile.pathJson = cast(dict, lastFile.pathJson) 
+					lastFile.pathJson = cast(dict, lastFile.pathJson)
 					if pathUtils.pathJsonEqual(fileToAdd.pathJson, lastFile.pathJson):
-						#if its the last file (we merge)
 						selfFiles[-1] += fileToAdd
-					else:
-						#if we need to append to list of files
-						# check if it exists earlier (which would be an error)
-						for searchFile in selfFiles[:-1]:
-							if not searchFile.isHardware:
-								searchFile.pathJson = cast(dict, searchFile.pathJson) 
-								if pathUtils.pathJsonEqual(fileToAdd.pathJson, searchFile.pathJson):
-									raise RuntimeError("Source file to add was found in the non-last position. "
-													"Merge is for immediate concatenations!")
-						selfFiles.append(fileToAdd)
+						continue
+				for searchFile in selfFiles[:-1]:
+					if not searchFile.isHardware:
+						searchFile.pathJson = cast(dict, searchFile.pathJson)
+						if pathUtils.pathJsonEqual(fileToAdd.pathJson, searchFile.pathJson):
+							raise RuntimeError("Source file to add was found in the non-last position. "
+												"Merge is for immediate concatenations!")
+				selfFiles.append(fileToAdd)
 
 		selfSfJson["files"] = [f.toJson() for f in selfFiles]
 		merged.attrs["source_files"] = json.dumps(selfSfJson, indent='\t')
@@ -228,11 +306,8 @@ class IQ(frxxData):
 			raise ValueError(f"LHS needs to be {type(self)}")
 		return other.__add__(self)
 	def __iadd__(self, other: "IQ") -> "IQ":
-		merged = cfUtils.cfConcat(self.ds, other.ds)
-		self.ds = merged
-		self.checkRequiredFields()
-		if not self.validateSelf():
-			raise RuntimeError("Something went wrong merging.")
+		merged = self.concat(other)
+		self.ds, self.dataVars = merged.ds, merged.dataVars
 		return self
 	
 	def breakAt(self, index: int, newVol: bool = False) -> Tuple["IQ", "IQ"]:
@@ -289,6 +364,8 @@ class IQ(frxxData):
 
 		ds1.attrs["source_files"] = json.dumps(ds1SfJson, indent='\t')
 		ds2.attrs["source_files"] = json.dumps(ds2SfJson, indent='\t')
+		if "source" in self.ds.encoding:
+			ds1.encoding["source"] = ds2.encoding["source"] = self.ds.encoding["source"]
 
 		IQ1 = IQ(ds1)
 		IQ1.checkRequiredFields()
@@ -304,17 +381,63 @@ class IQ(frxxData):
 	
 	@property
 	def iq(self):
-		if (len(self.ds["pol"]) == 2):
-			return np.ascontiguousarray(self.ds["iq"].data).view(np.complex64).squeeze()
-		else:
-			return np.ascontiguousarray(self.ds["iq"].data[0]).view(np.complex64).squeeze()
+		return self.getIQ()
 	
 	@property
 	def iqh(self):
-		return np.ascontiguousarray(self.ds["iq"].data[0]).view(np.complex64).squeeze()
+		return self.getIQ(pol=0)
 	
 	@property
 	def iqv(self):
-		if (len(self.ds["pol"]) != 2):
-			raise ValueError("Vertical channel iq only availible for dual-pol data.")
-		return np.ascontiguousarray(self.ds["iq"].data[1]).view(np.complex64).squeeze()
+		return self.getIQ(pol=1)
+
+	@property
+	def mask(self) -> NDArray | da.Array | None:
+		"""The optional IQ validity mask. A missing mask means all samples are valid."""
+		if "mask" in self.ds:
+			return self.ds["mask"].data.astype(bool, copy=False)
+		return None
+
+	def getIQ(self, name: str = "iq", *, pol: int | None = None, masked: bool = False,
+			pulses: slice | None = None):
+		"""Read complex samples from a named field. Pulse slices retain their axes."""
+		return self._getIQ(self.ds, name, pol=pol, masked=masked, pulses=pulses)
+
+	@staticmethod
+	def _getIQ(ds: xr.Dataset, name: str, *, pol: int | None, masked: bool, pulses: slice | None):
+		if name not in ds.data_vars or ds[name].dims != _IQ_DIMS:
+			raise ValueError(f"IQ field {name!r} is missing or does not have dimensions {_IQ_DIMS}.")
+		data = ds[name]
+		mask = ds.get("mask") if masked else None
+		if pulses is not None:
+			data = data.isel(time=pulses)
+			if mask is not None:
+				mask = mask.isel(time=pulses)
+		if pol == 1 and data.sizes["pol"] != 2:
+			raise ValueError("Vertical channel IQ is available only for dual-pol data.")
+		if pol is None and data.sizes["pol"] == 1:
+			pol = 0
+		if pol is not None:
+			data = data.isel(pol=pol)
+			if mask is not None:
+				mask = mask.isel(pol=pol, missing_dims="ignore")
+		samples = data.data.astype(np.float32, copy=False)
+		if (masked or pulses is not None) and isinstance(samples, da.Array):
+			samples = samples.rechunk({samples.ndim - 1: 2})
+		else:
+			samples = np.ascontiguousarray(samples)
+		complex_samples = samples.view(np.complex64).squeeze(axis=-1)
+		result = _apply_mask(complex_samples, mask.data if mask is not None else None)
+		return result if pulses is not None else result.squeeze()
+
+	@property
+	def m_iq(self):
+		return self.getIQ(masked=True)
+
+	@property
+	def m_iqh(self):
+		return self.getIQ(pol=0, masked=True)
+
+	@property
+	def m_iqv(self):
+		return self.getIQ(pol=1, masked=True)

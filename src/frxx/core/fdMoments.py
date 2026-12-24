@@ -1,14 +1,12 @@
 import numpy as np
 import xarray as xr
 
-import dask as d
-
 from typing import List, Union, Sequence
 from numpy.typing import NDArray
 
 import json
 
-from .frxxData import _FILL_VALUES, frxxData
+from .frxxData import _FILL_VALUES, _apply_mask, frxxData
 from ..utils import stringUtils as su
 
 class moments(frxxData):
@@ -41,13 +39,12 @@ class moments(frxxData):
 			}
 			self.requiredBools["ray_start_end"] = True
 		else:
-			self.ds = ds.copy(deep=False)
+			self._open_dataset(ds)
 			self.checkRequiredFields()
 			valid = self.validateSelf()
 			if not valid:
 				raise RuntimeError("Invalid format. See above.")
-			self.dataVars = json.loads(self.ds.attrs["data_vars"])
-			self.ds["mask"].data = self.ds["mask"].data.persist()
+			self.dataVars = [name for name in json.loads(self.ds.attrs["data_vars"]) if name in self.ds]
 
 	def setBeamSpec(self, angleSpacingDeg: float, beamOverlapDeg: float):
 		if angleSpacingDeg <= 0 or beamOverlapDeg < 0:
@@ -134,7 +131,7 @@ class moments(frxxData):
 		self._addDataVarToList(name)
 
 	def constructFilename(self) -> str:
-		return super()._constructFilename("cfradial")
+		return super()._constructFilename("cfrad.frxxM")
 	
 	def checkRequiredFields(self):
 		super()._checkRequiredFields()
@@ -177,23 +174,20 @@ class moments(frxxData):
 	
 	@property
 	def mask(self) -> NDArray:
-		self.ds["mask"].data = np.ascontiguousarray(self.ds["mask"].data).astype(bool)
-		return self.ds["mask"].data
+		return self.ds["mask"].data.astype(bool, copy=False)
 	
 	def __getattr__(self, name):
-		if name.startswith("m_"):
-			masked = True
-			name = name[2:]
-		else:
-			masked = False
+		masked = name.startswith("m_")
+		return self.getDataField(name[2:] if masked else name, masked=masked)
+
+	def getDataField(self, name: str, *, masked: bool = False):
+		"""Return a named moment field, optionally with its validity mask applied."""
 		if name in self.nonDataVars:
 			raise ValueError("Non data variables have their own attribute getters.")
 		if name not in self.ds:
 			raise ValueError("Attribute not found in dataset.")
 		
-		self.ds[name].data = np.ascontiguousarray(self.ds[name].data)
-
 		if masked:
-			return np.where(self.mask, self.ds[name].data, np.nan)
-		else:
-			return self.ds[name].data
+			return _apply_mask(self.ds[name].data, self.mask)
+		self.ds[name].data = np.ascontiguousarray(self.ds[name].data)
+		return self.ds[name].data

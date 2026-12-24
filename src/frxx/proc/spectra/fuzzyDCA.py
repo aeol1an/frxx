@@ -1,9 +1,10 @@
 from ...core import spectra
 from ...core.frxxData import _FILL_VALUES
+from ...core.fdSpectra import SpectralRay
 
 from ..algs import fuzzyDCA as DCA
 
-from typing import Tuple, List
+from typing import Tuple, List, Sequence
 from numpy.typing import NDArray
 
 import numpy as np
@@ -13,8 +14,8 @@ import dask.array as da
 
 
 def processRays(
-	PSDH: List[NDArray], 
-	sZDR: List[NDArray], sRHOHV: List[NDArray], 
+	PSDH: Sequence[SpectralRay],
+	sZDR: Sequence[SpectralRay], sRHOHV: Sequence[SpectralRay],
 	nf: NDArray,
 	pts: int, filterStrength: float
 ) -> Tuple[List[NDArray], List[NDArray], List[NDArray], List[NDArray], List[NDArray]]:
@@ -22,12 +23,14 @@ def processRays(
 	nr = PSDH[0].shape[0]
 	t = PSDH[0].dtype
 
-	def to_single_delayed(dask_arr):
-		return dask_arr.rechunk(dask_arr.shape).to_delayed(optimize_graph=False).item()
+	def ray_input(ray):
+		if isinstance(ray, da.Array):
+			return ray.rechunk(ray.shape).to_delayed(optimize_graph=False).item()
+		return ray
 
 	rays = [
 		d.delayed(DCA.processRay_S)( #type: ignore
-			*[to_single_delayed(arr) for arr in (PSDH[az], sZDR[az], sRHOHV[az])], np.int64(pts), t.type(filterStrength)
+			*[ray_input(arr) for arr in (PSDH[az], sZDR[az], sRHOHV[az])], np.int64(pts), t.type(filterStrength)
 		)
 		for az in range(naz)
 	]
@@ -36,7 +39,7 @@ def processRays(
 	for product in range(5):
 		chunks = [
 			da.from_delayed(
-				rays[az][product].astype(np.float32), #type: ignore
+				rays[az][product].astype(np.float32, copy=False), #type: ignore
 				shape=(nr, nf[az]),
 				dtype=np.float32,
 			)
@@ -47,10 +50,18 @@ def processRays(
 	return tuple(results)
 
 
-def addFields(s: spectra, pts: int = 9, filterStrength: float = 8.0, delayed = True) -> None:
+def addFields(
+	s: spectra, pts: int = 9, filterStrength: float = 8.0, delayed = True,
+	*, s_PSDH: str = "PSDH", s_sZDR: str = "sZDR", s_sRHOHV: str = "sRHOHV",
+	out_sZDRv: str = "sZDRv", out_sRHOHVv: str = "sRHOHVv",
+	out_Arain: str = "Arain", out_Anrain: str = "Anrain", out_PSDHF: str = "PSDHF",
+) -> None:
+	"""Add fuzzy DCA products using the selected spectral fields."""
+	outputs = [out_sZDRv, out_sRHOHVv, out_Arain, out_Anrain, out_PSDHF]
+	s._validate_output_names(outputs)
 	sZDRv, sRHOHVv, Arain, Anrain, PSDHF = processRays(
-		s.PSDH,
-		s.sZDR, s.sRHOHV,
+		s.getDataField(s_PSDH),
+		s.getDataField(s_sZDR), s.getDataField(s_sRHOHV),
 		s.vlens,
 		pts, filterStrength
 	)
@@ -89,34 +100,34 @@ def addFields(s: spectra, pts: int = 9, filterStrength: float = 8.0, delayed = T
 		for ray in PSDHF
 	]
 
-	s.addDataField('sZDRv', sZDRv, encoding=encoding,
+	s.addDataField(out_sZDRv, sZDRv, encoding=encoding,
 		attrs={
 			"long_name": "spectral_differential_reflectivity_variance",
 			"window_length": str(pts),
 			"units": "dB^2",
 		}
 	)
-	s.addDataField('sRHOHVv', sRHOHVv, encoding=encodingSmall,
+	s.addDataField(out_sRHOHVv, sRHOHVv, encoding=encodingSmall,
 		attrs={
 			"long_name": "spectral_correlation_coefficient_variance",
 			"window_length": str(pts),
 			"units": "unitless",
 		}
 	)
-	s.addDataField('Arain', Arain, encoding=encodingSmall,
+	s.addDataField(out_Arain, Arain, encoding=encodingSmall,
 		attrs={
 			"long_name": "raw_rain_aggregation",
 			"units": "unitless",
 		}
 	)
-	s.addDataField('Anrain', Anrain, encoding=encodingSmall,
+	s.addDataField(out_Anrain, Anrain, encoding=encodingSmall,
 		attrs={
 			"long_name": "normalized_rain_aggregation",
 			"comment": "Greater than 0.5 indicates DCA rain classification.",
 			"units": "unitless",
 		}
 	)
-	s.addDataField('PSDHF', PSDHF, encoding=encoding,
+	s.addDataField(out_PSDHF, PSDHF, encoding=encoding,
 		attrs={
 			"long_name": "DCA_filtered_power_spectral_density",
 			"filter_strength": f"{filterStrength:.2f}",
@@ -125,6 +136,6 @@ def addFields(s: spectra, pts: int = 9, filterStrength: float = 8.0, delayed = T
 	)
 
 	if not delayed:
-		s.load(['sZDRv', 'sRHOHVv', 'Arain', 'Anrain', 'PSDHF'])
+		s.load(outputs)
 
 	return

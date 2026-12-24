@@ -100,7 +100,7 @@ def processRays(
 		dt = np.float32 if product != 4 else np.bool_
 		chunks = [
 			da.from_delayed(
-				rays[az][product].astype(dt, pure=True), #type: ignore
+				rays[az][product].astype(dt, copy=False, pure=True), #type: ignore
 				shape=(nr, nf[az]),
 				dtype=dt,
 			)
@@ -119,8 +119,12 @@ def calculatePPIDPSD(
 	nBootstraps: int = 50, 
 	swathPulses: int | None = None, NFT: int | None = None, window: str = "blackman",
 	K: int = 1, KOffset: str | None = None, avgStrat: str | None = None,
-	delayed = True
+	delayed = True,
+	*, iq_iq: str = "iq",
+	out_PSDH: str = "PSDH", out_PSDV: str = "PSDV",
+	out_sZDR: str = "sZDR", out_sRHOHV: str = "sRHOHV",
 ) -> spectra:
+	"""Calculate PPI spectra from a named IQ field."""
 	if m is None:
 		if azSpacingDeg is None:
 			azSpacingDeg = 1.0
@@ -173,7 +177,7 @@ def calculatePPIDPSD(
 		elif KOffset not in ["high", "Low"]:
 			raise ValueError("KOffset can only be 'high' or 'low'.")
 	
-	iqh, iqv = (iq.iqh, iq.iqv)
+	iqh, iqv = iq.getIQ(iq_iq, pol=0), iq.getIQ(iq_iq, pol=1)
 
 	if m is not None:
 		time = m.time
@@ -243,25 +247,26 @@ def calculatePPIDPSD(
 		"add_offset": np.float32(0.0)
 	}
 
-	s.addDataField('PSDH', PSDH, encoding=encoding,
+	s._validate_output_names([out_PSDH, out_PSDV, out_sZDR, out_sRHOHV])
+	s.addDataField(out_PSDH, PSDH, encoding=encoding,
 		attrs={
 			"long_name": "horizontal_power_spectral_density",
 			"units": "dB",
 		}
 	)
-	s.addDataField('PSDV', PSDV, encoding=encoding,
+	s.addDataField(out_PSDV, PSDV, encoding=encoding,
 		attrs={
 			"long_name": "vertical_power_spectral_density",
 			"units": "dB",
 		}
 	)
-	s.addDataField('sZDR', sZDR, encoding=encoding,
+	s.addDataField(out_sZDR, sZDR, encoding=encoding,
 		attrs={
 			"long_name": "spectral_differential_reflectivity",
 			"units": "dB",
 		}
 	)
-	s.addDataField('sRHOHV', sRHOHV, encoding=encoding,
+	s.addDataField(out_sRHOHV, sRHOHV, encoding=encoding,
 		attrs={
 			"long_name": "spectral_correlation_coefficient",
 			"units": "unitless",

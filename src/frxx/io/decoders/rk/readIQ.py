@@ -1,5 +1,4 @@
 from pathlib import Path
-import os
 
 import numpy as np
 import dask.array as da
@@ -10,6 +9,7 @@ from typing import Union
 from numpy.typing import NDArray
 
 from ....core import IQ, _FILL_VALUES
+from ....utils import pathUtils, stringUtils
 
 class rkcfile:
     def __init__(self, filename, maxPulse = None, posFilename = None, verbose = True):
@@ -819,7 +819,7 @@ class rkcfile:
             
             return da.concatenate(arrays)
         
-        self.daskPulses = makeLazyMemmapArray(self.filename, IQDtype, (numPulses,), 10000, offset)
+        self.daskPulses = makeLazyMemmapArray(self.filename, IQDtype, (len(m),), 10000, offset)
 
         # #Get headers with direct OS read - slow so nvm
         # self.pulseHeaders = np.empty(numPulses, dtype=IQHdtype)
@@ -860,14 +860,17 @@ def readIQ(
     path: str | Path, copy = False,
     tzStr: str = 'US/Central', instrName: str = "RaXPol", 
     institution: str = "The University of Oklahoma",
-    correctedLat: float | None = None, correctedLon: float | None = None
+    correctedLat: float | None = None, correctedLon: float | None = None,
+    *, reader_kwargs: dict | None = None,
 ) -> IQ:
+    """Read raw returns as iq_raw and compressed returns as iq."""
     ret = IQ()
-    rkc = rkcfile(path, verbose=False)
+    options = {"verbose": False, **(reader_kwargs or {})}
+    rkc = rkcfile(path, **options)
 
-    if correctedLat is None:
+    if correctedLat is not None:
         rkc.header['desc']['latitude'] = correctedLat
-    if correctedLon is None:
+    if correctedLon is not None:
         rkc.header['desc']['longitude'] = correctedLon
 
     if copy:
@@ -933,12 +936,17 @@ def readIQ(
         rkc.header["config"]["systemPCal"]
     )
 
+    if rkc.header["dataType"] == "raw":
+        field_name = "iq_raw"
+    else:
+        field_name = "iq"
+
     ret.addDataField(
-        'iq',
+        field_name,
         data = iq,
         attrs = {
-            "units": "arbitrary_raw_transciever_units",
-            "long_name": "raw_in-phase_quadrature_returns",
+            "units": "arbitrary_transciever_units",
+            "long_name": "in-phase_quadrature_returns",
         },
         encoding = {
             "dtype": "float32",
@@ -950,3 +958,27 @@ def readIQ(
         raise RuntimeError("Structure wasn't able to validate. Check bools.")
 
     return ret
+
+
+def readIQBlock(path: str | Path | dict, *, ranges, **reader_kwargs) -> NDArray:
+    """Read inclusive pulse ranges with one file-level RadarKit reader."""
+    if isinstance(path, dict):
+        path = pathUtils.jsonToPath(path)
+    reader = rkcfile(path, **{"verbose": False, **reader_kwargs})
+    pulses = reader.pulses["iq"]
+    if not ranges or any(not 0 <= start <= end < len(pulses) for start, end in ranges):
+        raise IndexError(f"Saved IQ pulse ranges are outside {path}.")
+    blocks = [pulses[start:end + 1].transpose(1, 2, 0, 3) for start, end in ranges]
+    if len(blocks) == 1:
+        return np.ascontiguousarray(blocks[0])
+    result = np.empty((*blocks[0].shape[:2], sum(block.shape[2] for block in blocks), 2), dtype=pulses.dtype)
+    return np.concatenate(blocks, axis=2, out=result)
+
+
+def readIQSources(sources, *, reader="frxx.io.decoders.rk.readIQ.readIQBlock", reader_kwargs=None) -> NDArray:
+    """Read the file records from an IQ source_files header, in order."""
+    read = stringUtils.strToFunc(reader)
+    options = {} if reader_kwargs is None else reader_kwargs
+    blocks = [read(pathUtils.jsonToPath(source["file"]), ranges=source["idx"], **options)
+              for source in sources]
+    return blocks[0] if len(blocks) == 1 else np.concatenate(blocks, axis=2)

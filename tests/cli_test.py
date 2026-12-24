@@ -1,0 +1,212 @@
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+from types import ModuleType
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from netCDF4 import Dataset
+
+from frxx.cli import _RAW_DECODERS, main
+from frxx.utils.pathUtils import pathToJson, resolveFilePath
+
+
+class CLITest(TestCase):
+    def test_variable_edit_confirms_same_resolved_directory(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory).resolve() / "source"
+            source.mkdir()
+            sample = source / "frxxIQ.scan.nc"
+            sample.touch()
+            (source / "._frxxIQ.scan.nc").write_bytes(b"AppleDouble sidecar")
+            alias = source.with_name("alias")
+            alias.symlink_to(source, target_is_directory=True)
+            with patch("builtins.input", return_value="n") as confirm, patch("frxx.cli._edit_file_variables") as edit:
+                self.assertEqual(main(["--omitvars", "iq", "--source", str(source), "--dest", str(alias)]), 0)
+                confirm.assert_called_once()
+                edit.assert_not_called()
+            with patch("builtins.input", return_value="y") as confirm, patch(
+                "frxx.cli._edit_file_variables", return_value=True,
+            ) as edit:
+                self.assertEqual(main(["--resolvevars", "iq", "--source", str(source)]), 0)
+                confirm.assert_called_once()
+                edit.assert_called_once_with(sample, sample, {"iq"}, materialize=True, overwrite=True, verbose=False)
+
+    def test_qciq_accepts_a_destination_and_defaults_to_frxx_iq(self):
+        viewer = ModuleType("frxxv.qciq")
+        viewer.run = Mock(return_value=0)
+        with patch.dict(sys.modules, {"frxxv.qciq": viewer}):
+            self.assertEqual(main(["--qciq", "inputs"]), 0)
+            self.assertEqual(main(["--qciq", "inputs", "--dest", "selected"]), 0)
+        self.assertEqual(
+            [(call.args, call.kwargs) for call in viewer.run.call_args_list],
+            [((Path("inputs"),), {"dest": Path("frxxIQ")}), ((Path("inputs"),), {"dest": Path("selected")})],
+        )
+
+    def test_qciq_requires_the_optional_viewer(self):
+        with patch.dict(sys.modules, {"frxxv": None, "frxxv.qciq": None}):
+            with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+                main(["--qciq"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--qciq requires a frxx-view installation", stderr.getvalue())
+
+    def test_action_options_are_rejected_under_other_actions(self):
+        cases = [
+            (["--fromraw", "rk", "scan.rkc", "--iqpath", "inputs"], "--iqpath", "--rebase"),
+            (["--rebase", ".", "--copyiq"], "--copyiq", "--fromraw"),
+            (["--dest", "out"], "--dest", "--fromraw or --qciq or --resolvevars or --omitvars"),
+            (["--qciq", "--source", "inputs"], "--source", "--resolvevars or --omitvars"),
+        ]
+        for args, option, owner in cases:
+            with self.subTest(args=args), redirect_stderr(StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    main(args)
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(f"{option} can only be used with {owner}.", stderr.getvalue())
+
+    def test_fromraw_accepts_globs_and_explicit_files(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for name in ("one.rkc", "two.rkc"):
+                (root / name).touch()
+            dest = root / "output"
+            with patch("frxx.cli._convert_raw") as convert:
+                self.assertEqual(main([
+                    "--fromraw", "rk", str(root / "*.rkc"), str(root / "one.rkc"),
+                    "--dest", str(dest), "--copyiq",
+                ]), 0)
+            self.assertTrue(dest.is_dir())
+            self.assertEqual([call.args for call in convert.call_args_list], [
+                (_RAW_DECODERS["rk"], root / "one.rkc", dest, True),
+                (_RAW_DECODERS["rk"], root / "two.rkc", dest, True),
+            ])
+            self.assertEqual([call.kwargs for call in convert.call_args_list], [
+                {"verbose": False, "reader_kwargs": {}},
+                {"verbose": False, "reader_kwargs": {}},
+            ])
+
+    def test_fromraw_passes_verbose_flag_to_converter(self):
+        with TemporaryDirectory() as directory:
+            dest = Path(directory).resolve()
+            source = dest / "sweep.rkc"
+            source.touch()
+            for flag in ("-v", "--verbose"):
+                with self.subTest(flag=flag), patch("frxx.cli._convert_raw") as convert:
+                    self.assertEqual(main(["--fromraw", "rk", str(source), flag, "--dest", str(dest)]), 0)
+                    convert.assert_called_once_with(
+                        _RAW_DECODERS["rk"], source, dest, False, verbose=True, reader_kwargs={},
+                    )
+
+    def test_fromraw_forwards_extra_options_to_read_iq(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "scan.rkc"
+            source.touch()
+            iq = Mock(dataVars=["iq"])
+            iq.constructFilename.return_value = "frxxIQ.test.nc"
+            iq.ds.attrs = {"source_files": json.dumps({
+                "files": [{"file": pathToJson(source), "idx": [[0, 11]]}],
+            })}
+            with patch("frxx.io.decoders.rk.readIQ", return_value=iq) as read:
+                self.assertEqual(main([
+                    "--fromraw", "rk", "--correctedLat=34.51249", "--correctedLon", "-99.56151",
+                    str(source), "--instrName", "Adjusted RaXPol", "--dest", str(root),
+                    "--reader_kwargs", '{"maxPulse": 12}',
+                ]), 0)
+            read.assert_called_once_with(
+                source, copy=False, correctedLat=34.51249, correctedLon=-99.56151,
+                instrName="Adjusted RaXPol", reader_kwargs={"maxPulse": 12},
+            )
+            recipe = iq.setDelayedCompute.call_args.args[0]
+            computation, = json.loads(recipe.toJson())["computations"]
+            self.assertEqual(computation["kwargs"], {
+                "maxPulse": 12, "path": pathToJson(source.name), "ranges": [[0, 11]],
+            })
+
+    def test_rebase_rejects_decoder_options(self):
+        with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+            main(["--rebase", ".", "--iqpath", ".", "--correctedLat", "34.5"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("unrecognized arguments: --correctedLat 34.5", stderr.getvalue())
+
+    def test_fromraw_uses_registered_reader_and_its_reread_recipe(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "input.test"
+            source.touch()
+            iq = Mock(dataVars=["signal"])
+            iq.constructFilename.return_value = "frxxIQ.test.nc"
+            reader = Mock(return_value=(iq, "decoder.readSignal", {"source": str(source), "channels": [0, 1]}))
+            with patch.dict(_RAW_DECODERS, test=reader):
+                self.assertEqual(main(["--fromraw", "test", str(source), "--dest", str(root)]), 0)
+            reader.assert_called_once_with(source, False)
+            recipe = iq.setDelayedCompute.call_args.args[0]
+            computation, = json.loads(recipe.toJson())["computations"]
+            self.assertEqual(computation["function"], "decoder.readSignal")
+            self.assertEqual(computation["kwargs"], {"source": str(source), "channels": [0, 1]})
+            iq.save.assert_called_once_with(root / "frxxIQ.test.nc", omit=["signal"])
+
+    def test_rebase_updates_selected_types_even_when_files_are_missing(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            products = root / "products"
+            products.mkdir()
+            filename = products / "cfrad.frxxM.sweep.nc"
+            sidecar = products / "._cfrad.frxxM.sweep.nc"
+            sidecar.write_bytes(b"AppleDouble sidecar")
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "first.rkc").touch()
+            iq = root / "iq"
+            iq.mkdir()
+            (iq / "frxxIQ.first.nc").touch()
+            spectra = root / "spectra"
+            raw_record = {"file": pathToJson("../old/first.rkc"), "idx": [[0, 10]]}
+            recipe = {"computations": [{
+                "scope": "file", "function": "test.function", "return_variables": ["out"],
+                "kwargs": {
+                    "path": "../old/first.rkc",
+                    "a": {"frxx_data_type": "IQ", "path": "../old/frxxIQ.first.nc", "field": "iq"},
+                    "b": {"frxx_data_type": "spectra", "path": "../old/frxxSP.first.nc", "field": "PSDH"},
+                    "c": {"frxx_data_type": "moments", "path": "../old/cfrad.frxxM.first.nc", "field": "VEL"},
+                },
+            }]}
+            with Dataset(filename, "w") as nc:
+                nc.setncattr("source_files", json.dumps({"files": [raw_record, {"file": "hardware", "count": 1}]}))
+                nc.setncattr("frxx_delayed_compute", json.dumps(recipe))
+                nc.createDimension("time", 2)
+                nc.createVariable("data", "i4", ("time",))[:] = [1, 2]
+
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(main([
+                    "-r", str(products), "-sourcefilepath", str(raw), "--iqpath", str(iq),
+                    "--spectrapath", str(spectra),
+                ]), 0)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(stderr.getvalue().splitlines(), [f"{filename}: missing {spectra / 'frxxSP.first.nc'}"])
+            self.assertEqual(sidecar.read_bytes(), b"AppleDouble sidecar")
+            with Dataset(filename) as nc:
+                sources = json.loads(nc.getncattr("source_files"))["files"]
+                args = json.loads(nc.getncattr("frxx_delayed_compute"))["computations"][0]["kwargs"]
+                self.assertEqual(resolveFilePath(sources[0]["file"], filename), raw / "first.rkc")
+                self.assertEqual(sources[1], {"file": "hardware", "count": 1})
+                self.assertEqual(args["path"], "../raw/first.rkc")
+                self.assertEqual(args["a"]["path"], "../iq/frxxIQ.first.nc")
+                self.assertEqual(args["b"]["path"], "../spectra/frxxSP.first.nc")
+                self.assertEqual(args["c"]["path"], "../old/cfrad.frxxM.first.nc")
+                self.assertEqual(nc["data"][:].tolist(), [1, 2])
+
+            moments = root / "moments"
+            moments.mkdir()
+            (moments / "cfrad.frxxM.first.nc").touch()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                previous_messages = stderr.getvalue()
+                self.assertEqual(main(["-v", "--rebase", str(products), "--momentpath", str(moments)]), 0)
+                self.assertEqual(stderr.getvalue(), previous_messages)
+            with Dataset(filename) as nc:
+                args = json.loads(nc.getncattr("frxx_delayed_compute"))["computations"][0]["kwargs"]
+                self.assertEqual(args["c"]["path"], "../moments/cfrad.frxxM.first.nc")

@@ -1,3 +1,3 @@
 from . import decoders
 
-from .caseManager import FrxxCase, DelayedCompute
+from .caseManager import DelayedCompute, frxxDataFromFile

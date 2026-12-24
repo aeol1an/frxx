@@ -170,6 +170,30 @@ def jsonToPath(pathJson: dict) -> Path:
 	else:
 		return Path(prefix, *pathJson["dir"])
 
+def resolveFilePath(value: str | Path | dict, owner: str | Path | None = None) -> Path:
+	"""Resolve a file link against the directory of its declaring file."""
+	path = jsonToPath(value) if isinstance(value, dict) else Path(value)
+	if owner is not None:
+		path = Path(owner).parent / path
+	return path.resolve()
+
+def rebaseFilePath(value: str | Path | dict, owner: str | Path | None, target: str | Path | None) -> Path:
+	"""Return the same file link relative to a new declaring file, if possible."""
+	path = resolveFilePath(value, owner)
+	if target is not None:
+		try:
+			return Path(relpath(path, Path(target).parent.resolve()))
+		except ValueError:  # Windows cannot relativize paths across drives.
+			pass
+	return path
+
+def rebasePathJson(value: str | Path | dict, owner: str | Path | None, target: str | Path | None) -> dict:
+	"""Encode a rebased file link as path JSON."""
+	path = rebaseFilePath(value, owner, target)
+	if path.is_absolute() and isinstance(value, dict) and jsonToPath(value).is_absolute():
+		return value
+	return pathToJson(path, isDir=False)
+
 def editPathJsonPrefix(pathJson: dict, platform: str, prefix: str) -> dict:
 	if platform not in ('win', 'macos', 'linux'):
 		raise ValueError("Platform must be 'win', 'macos', or 'linux'.")

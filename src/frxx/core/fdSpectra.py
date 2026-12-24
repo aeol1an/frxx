@@ -1,19 +1,101 @@
 import numpy as np
 import xarray as xr
 
-from typing import Tuple, List, Union, Sequence, Annotated, cast
+from typing import Tuple, List, Union, Sequence, Annotated
 from numpy.typing import NDArray
 
 import dask as d
 import dask.array as da
+from dask.highlevelgraph import HighLevelGraph, MaterializedLayer
 
 import json
 import operator
+from uuid import uuid4
 
-from .frxxData import _FILL_VALUES, frxxData
+from .frxxData import _FILL_VALUES, _apply_mask, frxxData
 from ..utils import stringUtils as su
 
 AvgStrat = Annotated[Tuple[int, int] | None, "None if no averaging, or a Tuple of (K_r, K_az)"]
+SpectralRay = NDArray | da.Array
+
+
+def _concatenate_rays(rays: List[SpectralRay], dtype=None) -> SpectralRay:
+	if all(isinstance(ray, np.ndarray) for ray in rays):
+		return np.concatenate(rays, axis=1, dtype=dtype, casting="unsafe")
+	# Dask's conversion of a NumPy input makes a copy. Embed any resident
+	# rays as blocks directly when the inputs also include delayed rays.
+	blocks = [
+		da.from_delayed(d.delayed(ray, pure=False), shape=ray.shape, dtype=ray.dtype)
+		if isinstance(ray, np.ndarray) else ray
+		for ray in rays
+	]
+	data = da.concatenate(blocks, axis=1)
+	return data if dtype is None else data.astype(dtype, copy=False)
+
+
+class _RayBlocks(MaterializedLayer):
+	"""Dask backing layer with NumPy arrays and lazy slices of the field."""
+
+	def __init__(self, blocks: dict, parts: List[SpectralRay], ranges: List[Tuple[int, int]]):
+		super().__init__(blocks)
+		self.parts = tuple(parts)
+		self.positions = {extent: index for index, extent in enumerate(ranges)}
+
+	@classmethod
+	def from_parts(cls, parts: List[SpectralRay], ranges: List[Tuple[int, int]]) -> da.Array:
+		name = f"spectra-rays-{uuid4().hex}"
+		blocks = {}
+		dependencies = []
+		for index, part in enumerate(parts):
+			key = (name, 0, index)
+			if isinstance(part, np.ndarray):
+				blocks[key] = part
+			else:
+				delayed_part = part.rechunk(part.shape).to_delayed(optimize_graph=False).item()
+				blocks[key] = delayed_part.key
+				dependencies.append(delayed_part)
+		graph = HighLevelGraph.from_collections(name, cls(blocks, parts, ranges), dependencies=dependencies)
+		chunks = ((parts[0].shape[0],), tuple(part.shape[1] for part in parts))
+		return da.Array(graph, name, chunks, dtype=parts[0].dtype)
+
+	@staticmethod
+	def for_array(array: da.Array) -> "_RayBlocks | None":
+		if isinstance(array.dask, HighLevelGraph):
+			layer = array.dask.layers.get(array.name)
+			if isinstance(layer, _RayBlocks):
+				return layer
+		return None
+
+
+class _SpectralRays(Sequence[SpectralRay]):
+	"""Index rays in the current dataset without retaining their data."""
+
+	def __init__(self, owner: "spectra", name: str, masked: bool = False):
+		self.owner = owner
+		self.name = name
+		self.masked = masked
+
+	def __len__(self) -> int:
+		return self.owner.ds.sizes["time"]
+
+	def __getitem__(self, index):
+		if isinstance(index, slice):
+			return [self[i] for i in range(*index.indices(len(self)))]
+		start, end = self.owner.sb[operator.index(index)]
+		ray = self._read(self.name, start, end + 1)
+		if self.masked:
+			mask = self._read("mask", start, end + 1)
+			return _apply_mask(ray, mask)
+		return ray
+
+	def _read(self, name: str, start: int, stop: int) -> SpectralRay:
+		variable = self.owner.ds[name].variable
+		if variable.chunks is not None:
+			layer = _RayBlocks.for_array(variable.data)
+			if layer is not None and (start, stop) in layer.positions:
+				return layer.parts[layer.positions[start, stop]]
+		return variable.isel(velocity=slice(start, stop)).data
+
 
 class spectra(frxxData):
 	def __init__(self, ds: xr.Dataset | None = None):
@@ -48,15 +130,13 @@ class spectra(frxxData):
 			}
 			self.requiredBools["ray_start_end"] = True
 		else:
-			self.ds = ds.copy(deep=False)
+			self._open_dataset(ds)
 			self.checkRequiredFields()
 			valid = self.validateSelf()
 			if not valid:
 				raise RuntimeError("Invalid format. See above.")
-			self.dataVars = json.loads(self.ds.attrs["data_vars"])
-			self.ds["mask"].data = self.ds["mask"].data.persist()
-			
-		self._dataCache = {}
+			self.dataVars = [name for name in json.loads(self.ds.attrs["data_vars"]) if name in self.ds]
+			self.ds["spectra_boundaries"].load()
 
 	def setBeamSpec(self, angleSpacingDeg: float, beamOverlapDeg: float):
 		if angleSpacingDeg <= 0 or beamOverlapDeg < 0:
@@ -132,7 +212,7 @@ class spectra(frxxData):
 
 		self.requiredBools["SNR_threshold"] = True
 
-	def setMask(self, mask: List[NDArray[np.bool_]], comment: str):
+	def setMask(self, mask: List[SpectralRay], comment: str):
 		if not (isinstance(mask, List)):
 			raise TypeError("Spectra can be jagged so the first dim should be a python list. " \
 							"This functon handles filling with NaNs.")
@@ -197,11 +277,8 @@ class spectra(frxxData):
 			}
 		)
 		
-		concatData = da.concatenate(mask, axis=1)
-		self._dataCache["mask"] = mask
-
 		self.ds["mask"] = self._constructDataArray(
-			data = concatData,
+			data = _concatenate_rays(mask),
 			dims = ["range", "velocity"],
 			encoding = {
 				"dtype": "int8",
@@ -218,7 +295,7 @@ class spectra(frxxData):
 		self.requiredBools["mask"] = True
 
 
-	def addDataField(self, name: str, data: List[NDArray], attrs, encoding):
+	def addDataField(self, name: str, data: List[SpectralRay], attrs, encoding):
 		if not all(self.requiredBools.values()):
 			raise ValueError("Set all spectra object variables.")
 		if not (isinstance(data, List)):
@@ -243,12 +320,8 @@ class spectra(frxxData):
 		if not np.array_equal(lens, self.ds["vlens"].values):
 			raise ValueError("All data variables must have the same shape.")
 
-		concatData = da.concatenate(data, axis=1)
-		self._dataCache[name] = data
-		self._dataCache[f"m_{name}"] = [da.where(self.mask[i], data[i], np.nan) for i in range(len(data))]
-
 		self.ds[name] = self._constructDataArray(
-			data = concatData.astype(np.float32),
+			data = _concatenate_rays(data, dtype=np.float32),
 			dims = ["range", "velocity"],
 			attrs = attrs,
 			encoding = encoding
@@ -286,54 +359,90 @@ class spectra(frxxData):
 		self.requiredBools["fourier_spec"] = self._checkAttrs(attrs)
 
 	def load(self, vars: List[str] | None = None, dontLoadMask: bool = False):
+		"""Load selected fields into NumPy arrays owned by the dataset."""
 		if vars is None:
-			vars = self.dataVars + ["mask"]
-		vars = cast(List[str], vars)
-
-		super().load(vars)
-
-		if "mask" in vars:
-			vars.remove("mask")
-			vars = ["mask"] + vars
-
-		bnds = self.sb
-
-		for var in vars:
-			self.ds[var].data = da.asarray(self.ds[var].data, name=False)
-			self._dataCache[var] = [self.ds[var].data[:, bnd[0]:bnd[1]+1] for bnd in bnds]
-			if var != "mask":
-				self._dataCache[f"m_{var}"] = \
-					[da.where(self.mask[i], self._dataCache[var][i], np.nan) 
-					for i in range(len(bnds))]
-
-	def loadRay(self, index: int, vars: List[str] | None = None):
-		if vars is None:
-			vars = self.dataVars
-		vars = cast(List[str], vars)
-		
-		invalid = [v for v in vars if v not in self.dataVars]
+			vars = self.dataVars if dontLoadMask else self.dataVars + ["mask"]
+		invalid = [name for name in vars if name not in self.dataVars + ["mask"]]
 		if invalid:
 			raise ValueError(f"Variables not in dataset: {invalid}")
-		
-		varsNoMask = [v for v in vars if v != "mask"]
 
-		toLoad = [
-			self._dataCache[var][index] if var in self._dataCache 
-			else getattr(self, var)[index] #causes caching
-			for var in vars
-		]
-		toLoadMasked = [self._dataCache[f"m_{var}"][index] for var in varsNoMask] 
-		#no need to cache masked because getattr does it
+		selected = self.ds[list(dict.fromkeys(vars))].copy(deep=False)
+		chunked = {
+			name: selected[name].data for name in selected.data_vars
+			if selected[name].chunks is not None
+		}
+		if chunked:
+			sources = list(chunked.values())
+			scheduler = d.base.get_scheduler(collections=sources)
+			# Only in-process schedulers can write to local NumPy buffers.
+			# Other schedulers return their data through xarray's load below.
+			if scheduler in (d.threaded.get, d.local.get_sync):
+				buffers = [np.empty(source.shape, dtype=source.dtype) for source in sources]
+				targets = [d.delayed(buffer, pure=False) for buffer in buffers]
+				da.store(sources, targets, lock=False, scheduler=scheduler)
+				for name, buffer in zip(chunked, buffers):
+					selected[name].data = buffer
+		self.ds.update(selected.load())
 
-		loaded = d.persist(*(toLoad+toLoadMasked)) #type: ignore
+	def loadRay(self, index: int, vars: List[str] | None = None) -> None:
+		"""Materialize one ray of the selected fields in the dataset.
 
-		i = 0
-		for var in vars:
-			self._dataCache[var][index] = loaded[i]
-			i += 1
-		for var in varsNoMask:
-			self._dataCache[f"m_{var}"][index] = loaded[i]
-			i += 1
+		Access the resulting NumPy arrays through the usual field or mask
+		attributes. Other rays remain lazy.
+		"""
+		if vars is None:
+			vars = self.dataVars
+		fields = list(dict.fromkeys(name.removeprefix("m_") for name in vars))
+		invalid = [field for field in fields if field not in self.dataVars + ["mask"]]
+		if invalid:
+			raise ValueError(f"Variables not in dataset: {invalid}")
+		if fields and "mask" not in fields:
+			fields.append("mask")
+
+		bounds = self.sb
+		start, end = bounds[operator.index(index)]
+		extent = (start, end + 1)
+
+		pending = {}
+		for field in fields:
+			variable = self.ds[field].variable
+			# Accessing .data on an unchunked file would read the entire field.
+			if variable._in_memory:
+				continue
+			layer = _RayBlocks.for_array(variable.data) if variable.chunks is not None else None
+			if layer is not None and extent in layer.positions:
+				ranges = list(layer.positions)
+				parts = list(layer.parts)
+				position = layer.positions[extent]
+			else:
+				ranges = self._ray_ranges(bounds)
+				if variable.chunks is None:
+					variable = variable.chunk({"velocity": tuple(stop - start for start, stop in ranges)})
+				array = variable.data
+				parts = [array[:, start:stop] for start, stop in ranges]
+				position = ranges.index(extent)
+			if not isinstance(parts[position], np.ndarray):
+				pending[field] = (ranges, parts, position)
+
+		loaded = d.compute(*(parts[position] for _, parts, position in pending.values()))
+		for (field, (ranges, parts, position)), ray in zip(pending.items(), loaded):
+			parts[position] = ray
+			self.ds[field].data = _RayBlocks.from_parts(parts, ranges)
+
+	def _ray_ranges(self, bounds: NDArray) -> List[Tuple[int, int]]:
+		# A sweep sliced along time can still contain bins outside its rays.
+		ranges = []
+		last = 0
+		for start, stop in sorted({(int(start), int(end) + 1) for start, end in bounds}):
+			if start < last:
+				raise ValueError("Spectral ray boundaries overlap.")
+			if start > last:
+				ranges.append((last, start))
+			ranges.append((start, stop))
+			last = stop
+		if last < self.ds.sizes["velocity"]:
+			ranges.append((last, self.ds.sizes["velocity"]))
+		return ranges
 
 	def validateSelf(self) -> bool:
 		base = super()._validateSelf()
@@ -362,47 +471,22 @@ class spectra(frxxData):
 
 	@property
 	def sb(self) -> NDArray:
-		self.ds["spectra_boundaries"].data = np.ascontiguousarray(self.ds["spectra_boundaries"].data)
-		return self.ds["spectra_boundaries"].data
+		return self.ds["spectra_boundaries"].to_numpy()
 	
 	@property
-	def mask(self) -> List[NDArray[np.bool_]]:
-		if "mask" in self._dataCache:
-			return self._dataCache["mask"]
-
-		if not self.requiredBools["mask"]:
+	def mask(self) -> Sequence[SpectralRay]:
+		if "mask" not in self.ds:
 			raise AttributeError("Mask has not been set.")
+		return _SpectralRays(self, "mask")
 
-		bnds = self.sb
-		raw = da.asarray(self.ds["mask"].data, name=False)
-		rayList = [raw[:, bnd[0]:bnd[1]+1] for bnd in bnds]
-		self._dataCache["mask"] = rayList
-
-		return rayList
-
-	def __getattr__(self, name) -> List[NDArray]:
+	def __getattr__(self, name) -> Sequence[SpectralRay]:
 		if name.startswith("_"):
 			raise AttributeError(name)
-		if name in self._dataCache:
-			return self._dataCache[name]
 		masked = name.startswith("m_")
-		if masked:
-			name = name[2:]
-		if name not in self.dataVars:
+		return self.getDataField(name[2:] if masked else name, masked=masked)
+
+	def getDataField(self, name: str, *, masked: bool = False) -> Sequence[SpectralRay]:
+		"""Return a named spectral field indexed by ray."""
+		if name not in self.dataVars or name not in self.ds:
 			raise AttributeError(f"'{name}' not found in dataset.")
-		if name not in self.ds:
-			raise AttributeError(f"'{name}' not found in dataset.")
-
-		# Rechunk to align with ray boundaries
-		bnds = self.sb
-		raw = da.asarray(self.ds[name].data, name=False)
-		rayList = [raw[:, bnd[0]:bnd[1]+1] for bnd in bnds]
-		self._dataCache[name] = rayList
-
-		# Build and cache masked version too
-		maskedList = [da.where(self.mask[i], raw[:, bnd[0]:bnd[1]+1], np.nan) for i, bnd in enumerate(bnds)] 
-		self._dataCache[f"m_{name}"] = maskedList
-
-		if masked:
-			return maskedList #type: ignore
-		return rayList
+		return _SpectralRays(self, name, masked)

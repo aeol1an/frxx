@@ -43,7 +43,7 @@ class SourceFile:
 			if nIdx is None:
 				raise ValueError("Filename must be hardware if nIdx is none.")
 			sfJson = {
-				"file": pathUtils.pathToJson(Path(filename).resolve()),
+				"file": pathUtils.rebasePathJson(filename, None, None),
 			}
 			return SourceFile(sfJson, [[0, nIdx-1]])
 		

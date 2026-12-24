@@ -1,5 +1,5 @@
 from ...core import moments, spectra
-from ...core.frxxData import _FILL_VALUES
+from ...core.frxxData import _FILL_VALUES, _apply_mask
 
 from ..algs import fuzzyDCA as DCA
 
@@ -11,17 +11,20 @@ import numpy as np
 import dask as d
 import dask.array as da
 
-def _processRays(PSDHF, PSDH, VEL, va, flipVel):
+def _processRays(PSDHF, PSDH, mask, VEL, va, flipVel):
 	naz = len(PSDHF)
 	nr = len(VEL[0])
 
-	def processRay_M_precompute(vars, VEL, va, flipVel):
-		PSDHF, PSDH = tuple(vars[n*nr:(n+1)*nr] for n in range(2))
-		return DCA.processRay_M(PSDHF, PSDH, VEL, va, flipVel)
+	def process_ray(PSDHF, PSDH, mask, VEL, va, flipVel):
+		# The old stacked inputs shared one dtype. Preserve that promotion
+		# for fields with different on-disk encodings.
+		dtype = np.result_type(PSDHF.dtype, PSDH.dtype, np.nan)
+		masked_psd = _apply_mask(PSDH.astype(dtype, copy=False), mask)
+		return DCA.processRay_M(PSDHF.astype(dtype, copy=False), masked_psd, VEL, va, flipVel)
 
 	rays = [
-		d.delayed(processRay_M_precompute, nout=2)( #type: ignore
-			da.concatenate((PSDHF[az], PSDH[az]), axis=0), VEL[az], va, flipVel
+		d.delayed(process_ray, nout=2)( #type: ignore
+			PSDHF[az], PSDH[az], mask[az], VEL[az], va, flipVel
 		)
 		for az in range(naz)
 	]
@@ -41,11 +44,19 @@ def _processRays(PSDHF, PSDH, VEL, va, flipVel):
 	return tuple(results)
 
 
-def addFields(m: moments, s: spectra, delayed=False) -> None:
+def addFields(
+	m: moments, s: spectra, delayed=False,
+	*, m_VEL: str = "VEL", s_PSDHF: str = "PSDHF", s_PSDH: str = "PSDH",
+	out_DCAVEL: str = "DCAVEL", out_DCAVDIFF: str = "DCAVDIFF",
+) -> None:
+	"""Add fuzzy DCA moments using the selected velocity and spectral fields."""
+	outputs = [out_DCAVEL, out_DCAVDIFF]
+	m._validate_output_names(outputs)
 	# The correction hypothesis test uses missing PSDH bins as evidence, so pass
 	# the spectrum with its stored validity mask applied.
 	DCAVEL, DCAVDIFF = _processRays(
-		s.PSDHF, s.m_PSDH, m.m_VEL, m.va[0], m.phaseReversed
+		s.getDataField(s_PSDHF), s.getDataField(s_PSDH), s.mask,
+		m.getDataField(m_VEL, masked=True), m.va[0], m.phaseReversed
 	)
 	#DCAVEL, DCAVDIFF = _processRaysP(ListType(s.PSDHF), ListType(s.PSDH), m.VEL, m.va[0], m.phaseReversed)
 
@@ -62,7 +73,7 @@ def addFields(m: moments, s: spectra, delayed=False) -> None:
 	}
 
 	m.addDataField(
-		"DCAVEL", DCAVEL, encoding=encoding,
+		out_DCAVEL, DCAVEL, encoding=encoding,
 		attrs={
 			"long_name": "DCA_filtered_doppler_velocity",
 			"units": "m/s",
@@ -70,7 +81,7 @@ def addFields(m: moments, s: spectra, delayed=False) -> None:
 		}
 	)
 	m.addDataField(
-		"DCAVDIFF", DCAVDIFF, encoding=encoding,
+		out_DCAVDIFF, DCAVDIFF, encoding=encoding,
 		attrs={
 			"long_name": "DCA_doppler_velocity_correction",
 			"units": "m/s",
@@ -79,4 +90,4 @@ def addFields(m: moments, s: spectra, delayed=False) -> None:
 	)
 
 	if not delayed:
-		m.load(["DCAVEL", "DCAVDIFF"])
+		m.load(outputs)
