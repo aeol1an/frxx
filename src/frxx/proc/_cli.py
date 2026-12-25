@@ -48,6 +48,8 @@ def _add_parameters(parser, function, alternatives):
     inputs = {}
     for name, parameter in signature(function).parameters.items():
         annotation = _argument_type(parameter, hints.get(name, Parameter.empty))
+        if name == "delayed" and annotation is bool:
+            continue
         required = parameter.default is Parameter.empty
         if annotation in by_type:
             kind = by_type[annotation]
@@ -133,7 +135,9 @@ def _output_path(kind, paths, inputs, dest):
     return dest / f"{_FORMATS[kind][2]}.{suffix}"
 
 
-def _process_file(function, kind, paths, inputs, kwargs, output, verbose, overwrite):
+def _process_file(function, kind, paths, inputs, kwargs, output, verbose, overwrite, recipe_builder=None):
+    from ..core.frxxData import _recipe_manifest
+
     with ExitStack() as stack, dask.config.set(scheduler="synchronous"):
         data = {}
         for name, path in paths.items():
@@ -145,7 +149,21 @@ def _process_file(function, kind, paths, inputs, kwargs, output, verbose, overwr
                 raise ValueError(f"{path} does not contain frxx {inputs[name]}.")
             data[name] = item
 
-        result = function(**data, **kwargs)
+        omit = set()
+        if recipe_builder is None:
+            if verbose:
+                print(f"Computing {function.__module__}.{function.__name__} for {output.name}", flush=True)
+            result = function(**data, **kwargs)
+        else:
+            if verbose:
+                print(f"Preparing recipe for {output.name}", flush=True)
+            result = function(**data, **kwargs)
+            fields = recipe_builder(result, **data, **kwargs)
+            omit.update(fields)
+            for name, item in data.items():
+                if item is result or (result is None and inputs[name] == kind):
+                    omit.update(item.ds.encoding.get("_frxx_omitted_fields", ()))
+                    break
         output_type = _FORMATS[kind][0]
         if result is None:
             result = next((item for item in data.values() if isinstance(item, output_type)), None)
@@ -157,9 +175,14 @@ def _process_file(function, kind, paths, inputs, kwargs, output, verbose, overwr
             raise ValueError(f"Processor produced {result.constructFilename()!r}, expected {output.name!r}.")
         if output.is_symlink() or (output.exists() and not output.is_file()):
             raise ValueError(f"Refusing to replace a non-regular output: {output}")
+        if recipe_builder is not None:
+            recipes = _recipe_manifest(result.ds)["computations"]
+            backed = {name for job in recipes for name in job["return_variables"]}
+            if not fields or not omit <= backed or not omit <= set(result.ds.variables):
+                raise ValueError("Recipe-only output requires a saved recipe for every omitted field.")
         if verbose:
             print(f"Saving {output.resolve()}", flush=True)
-        result.save(output, overwrite=overwrite)
+        result.save(output, omit=sorted(omit), overwrite=overwrite)
 
 
 def _algorithm_parser(kind, name, function, alternatives, prog="frxx"):
@@ -173,8 +196,12 @@ def _algorithm_parser(kind, name, function, alternatives, prog="frxx"):
         description=function.__doc__,
         allow_abbrev=False,
     )
-    parser.add_argument("-v", "--verbose", action="store_true", help="Show input and output paths.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Show opening, computing, and saving progress.")
     parser.add_argument("--dest", type=Path, default=dest, metavar="DIR", help=f"Output directory (default: {dest}).")
+    delayed = signature(function).parameters.get("delayed")
+    if delayed is not None and _argument_type(delayed, get_type_hints(function).get("delayed", Parameter.empty)) is bool:
+        parser.add_argument("--lazy", "--delayed", action="store_true",
+                            help="Save recipes and omit computed fields. Requires processor recipe support.")
     inputs = _add_parameters(parser, function, alternatives)
     parameters = signature(function).parameters
     if not any(parameters[key].default is Parameter.empty for key in inputs):
@@ -190,13 +217,28 @@ def validate_processor(kind, name, function, alternatives):
     _algorithm_parser(kind, name, function, alternatives)
 
 
+def list_processors(parser, kind):
+    try:
+        functions = processor_names(kind)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    if not functions:
+        print(f"No processing algorithms are registered for {kind}.")
+        return 0
+    print(f"Available {kind} processors:")
+    for name in sorted(functions):
+        print(f"  {name}")
+    print(f"Use {parser.prog} -p -o {kind} FUNCTION --help for function options.")
+    return 0
+
+
 def run(parent, selection, argv):
     """Parse algorithm-specific options, then process each matched set of files."""
     if selection is None:
         if "--help" in argv:
             parent.print_help()
             parent.exit()
-        parent.error("--process requires --out FORMAT FUNCTION.")
+        parent.error("--process requires --out FORMAT FUNCTION. Use --process FORMAT to list functions.")
     kind, name = selection
     try:
         functions = processor_names(kind)
@@ -204,11 +246,18 @@ def run(parent, selection, argv):
             raise ValueError(f"No processing algorithms are registered for {kind}.")
         if name not in functions:
             raise ValueError(f"Unknown {kind} function {name!r}. Available functions: {', '.join(functions)}.")
-        _, function, alternatives = load_processor(functions[name])
+        module, function, alternatives = load_processor(functions[name])
         parser, inputs = _algorithm_parser(kind, name, function, alternatives, parent.prog)
     except (ImportError, OSError, AttributeError, NameError, TypeError, ValueError, argparse.ArgumentError) as error:
         parent.error(str(error))
     options = vars(parser.parse_args(argv))
+    recipe_builder = None
+    if "lazy" in options:
+        options["delayed"] = options.pop("lazy")
+        if options["delayed"]:
+            recipe_builder = getattr(module, "CLI_RECIPE_BUILDERS", {}).get(functions[name].rsplit(".", 1)[-1])
+            if recipe_builder is None:
+                parser.error(f"{name} does not provide a saved recipe for --lazy.")
     if alternatives:
         dataset, beam = alternatives
         if options[dataset] is not None:
@@ -246,7 +295,7 @@ def run(parent, selection, argv):
     failed = False
     for output, job in jobs.items():
         try:
-            _process_file(function, kind, job, inputs, kwargs, output, verbose, output in existing)
+            _process_file(function, kind, job, inputs, kwargs, output, verbose, output in existing, recipe_builder)
         except (OSError, ValueError, TypeError, RuntimeError, KeyError, IndexError, AttributeError) as error:
             source = ", ".join(str(path) for path in job.values())
             print(f"{source}: {error}", file=sys.stderr)

@@ -324,8 +324,8 @@ def main(argv: list[str] | None = None) -> int:
 	parser.add_argument("-v", "--verbose", action="store_true", help="Show progress messages.")
 	_add_options(parser, _SHARED_OPTIONS)
 	commands = parser.add_mutually_exclusive_group()
-	commands.add_argument("-p", "--process", action="store_const", const=True,
-						  help="Process frxx files with a radar algorithm.")
+	commands.add_argument("-p", "--process", nargs="*", metavar="FORMAT_OR_FUNCTION",
+						  help="Use -p FORMAT to list processors, or -p FORMAT FUNCTION to select one.")
 	commands.add_argument("--addpath", type=Path, metavar="DIR",
 						  help="Append a directory to the configured Python import paths.")
 	commands.add_argument("--registerproc", nargs=2, metavar=("FORMAT", "FUNCTION"),
@@ -373,9 +373,20 @@ def main(argv: list[str] | None = None) -> int:
 		return _configure_extensions(parser, args)
 
 	if action == "process":
-		from .proc._cli import run
+		from .proc._cli import list_processors, run
 
 		selection = options.pop("out", None)
+		process_args = args[action]
+		if process_args:
+			if selection is not None:
+				parser.error("Use --process FORMAT FUNCTION or --process --out FORMAT FUNCTION.")
+			if len(process_args) == 1:
+				if options or remaining:
+					parser.error("--process FORMAT lists processors and takes no other arguments.")
+				return list_processors(parser, process_args[0])
+			if len(process_args) != 2:
+				parser.error("--process accepts FORMAT and FUNCTION.")
+			selection = process_args
 		algorithm_args = [
 			f"{active_options[key]['flags'][-1]}={value}" for key, value in options.items()
 		]

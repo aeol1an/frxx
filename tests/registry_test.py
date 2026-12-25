@@ -63,10 +63,13 @@ def test_custom_processor_and_decoder_round_trip(tmp_path, config, capsys):
         assert cli.main(["--registerproc", "iq", f"{name}.addField"]) == 0
         assert cli.main(["--registerdecoder", "fixture", name]) == 0
         assert str(module_path.resolve()) in capsys.readouterr().out
-        with pytest.raises(SystemExit) as error:
-            cli.main(["--process", "--out", "iq", f"{name}.addField", "--help"])
-        assert error.value.code == 0
-        assert "--scale" in capsys.readouterr().out
+        assert cli.main(["-p", "iq"]) == 0
+        assert f"{name}.addField" in capsys.readouterr().out
+        for selection in (["--out", "iq", f"{name}.addField"], ["iq", f"{name}.addField"]):
+            with pytest.raises(SystemExit) as error:
+                cli.main(["-v", "--process", *selection, "-h"])
+            assert error.value.code == 0
+            assert "--scale" in capsys.readouterr().out
 
         source = _write_iq(tmp_path / "input")
         assert cli.main(["--process", "--out", "iq", f"{name}.addField",

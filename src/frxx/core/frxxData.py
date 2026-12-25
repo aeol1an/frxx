@@ -1148,6 +1148,7 @@ def _prepare_dataset(dataset: xr.Dataset):
 	plan = DelayedCompute(filePath=ds.encoding.get("source"))
 	plan._readComputations(manifest)
 	missing = {name: info for name, info in manifest.get("variables", {}).items() if name not in ds}
+	ds.encoding["_frxx_omitted_fields"] = tuple(missing)
 	opened = _OPENING.get()
 	if plan.filePath is not None and plan.filePath in opened:
 		raise ValueError(f"Circular delayed file dependency at {plan.filePath}.")

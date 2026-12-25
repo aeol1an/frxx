@@ -28,6 +28,15 @@ A processor must annotate its frxx data inputs and return the selected output
 type, or declare `-> None` when it edits an input of that type in place.
 Other named arguments become CLI options.
 
+For a processor with a boolean `delayed` argument, the CLI defaults it to
+`False`. `--lazy` (also `--delayed`) sets it to `True` and omits the new
+fields from the output. To support recipe-only saves, define a
+`CLI_RECIPE_BUILDERS` mapping in the processor's module. The entry for the
+function name receives the processor's return value and the same keyword
+arguments, attaches a delayed-compute recipe, and returns the field names to
+omit. Processors must defer computing their data when called with
+`delayed=True`.
+
 A decoder module provides `readIQ(path, *, copy=False, **kwargs)`, returning
 an IQ object with its source file set, and `readIQBlock(path, *, ranges,
 **kwargs)`, returning samples ordered as polarization, range, time, and IQ

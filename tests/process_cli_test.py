@@ -66,6 +66,8 @@ def test_process_algorithm_help(kind, function, options, capsys):
       "--momentpath", "moments", "--azSpacingDeg", "1"], "cannot be used with --momentpath"),
     (["-o", "spectra", "fuzzyDCA.addFields", "--spectrapath", "spectra",
       "--filterStrength", "bad"], "invalid float value"),
+    (["-o", "spectra", "fuzzyDCA.addFields", "--spectrapath", "spectra",
+      "--lazy"], "does not provide a saved recipe"),
 ])
 def test_process_validation(args, message, capsys):
     with pytest.raises(SystemExit) as error:
@@ -95,7 +97,7 @@ def test_process_confirms_batch_before_processing(tmp_path, monkeypatch, answer)
         assert "2 existing output" in prompt
         return answer
 
-    def process(function, kind, job, inputs, kwargs, output, verbose, overwrite):
+    def process(function, kind, job, inputs, kwargs, output, verbose, overwrite, recipe_builder):
         assert overwrite
         events.append(output.name)
 
@@ -106,7 +108,7 @@ def test_process_confirms_batch_before_processing(tmp_path, monkeypatch, answer)
     assert events == (["prompt", source.name, "second.nc"] if answer == "y" else ["prompt"])
 
 
-def test_process_moments_and_spectra_pipeline(tmp_path):
+def test_process_moments_and_spectra_pipeline(tmp_path, capsys):
     iq_path = _write_iq(tmp_path / "iq")
     moments_dir = tmp_path / "moments"
     spectra_dir = tmp_path / "spectra"
@@ -114,10 +116,13 @@ def test_process_moments_and_spectra_pipeline(tmp_path):
     spectra_dca_dir = tmp_path / "spectra_dca"
     moments_dca_dir = tmp_path / "moments_dca"
 
-    assert main(["-p", "-o", "moments", "standard.calculateDualPolPPIACF",
+    assert main(["-v", "-p", "-o", "moments", "standard.calculateDualPolPPIACF",
                  "--iqpath", str(iq_path), "--dest", str(moments_dir),
                  "--iq_iq", "iq_compressed", "--SNRthresholddB", "-10", "-12",
                  "--out_VEL", "MYVEL", "--subtractNoiseEstimate", "false"]) == 0
+    assert [line.split()[0] for line in capsys.readouterr().out.splitlines()] == [
+        "Opening", "Computing", "Saving",
+    ]
     assert main(["-p", "-o", "spectra", "standard.calculatePPIDPSD",
                  "--iqpath", str(iq_path.parent), "--momentpath", str(moments_dir),
                  "--dest", str(spectra_dir), "--nBootstraps", "0",
@@ -128,11 +133,11 @@ def test_process_moments_and_spectra_pipeline(tmp_path):
     assert main(["-p", "-o", "spectra", "fuzzyDCA.addFields",
                  "--spectrapath", str(spectra_dir / "frxxS.*.nc"),
                  "--dest", str(spectra_dca_dir), "--s_PSDH", "MYPSD",
-                 "--out_PSDHF", "MYPSDHF", "--pts", "3", "--delayed", "false"]) == 0
+                 "--out_PSDHF", "MYPSDHF", "--pts", "3"]) == 0
     assert main(["-p", "-o", "moments", "fuzzyDCA.addFields",
                  "--momentpath", str(moments_dir), "--spectrapath", str(spectra_dca_dir),
                  "--dest", str(moments_dca_dir), "--m_VEL", "MYVEL", "--s_PSDH", "MYPSD",
-                 "--s_PSDHF", "MYPSDHF", "--out_DCAVDIFF", "MYDIFF", "--delayed", "true"]) == 0
+                 "--s_PSDHF", "MYPSDHF", "--out_DCAVDIFF", "MYDIFF"]) == 0
 
     suffix = iq_path.name.removeprefix("frxxIQ.")
     spectrum = frxxDataFromFile(spectra_dca_dir / f"frxxS.{suffix}")
