@@ -1,5 +1,6 @@
 python_sources = files(
     '__init__.py',
+    '_cli.py',
 )
 
 py.install_sources(

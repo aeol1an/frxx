@@ -6,6 +6,7 @@ import dask.array as da
 import numpy as np
 
 from frxx.core import IQ, moments, spectra
+from frxx import masks
 
 
 def make_spectra():
@@ -142,7 +143,9 @@ class OnDemandMaskTest(TestCase):
         self.assertIsInstance(masked, da.Array)
         np.testing.assert_array_equal(masked.compute(), np.where(valid.compute(), 1, np.nan))
         self.assertIs(sweep.ds["VEL"].data, data)
-        self.assertIs(sweep.ds["mask"].data, valid)
+        self.assertIsInstance(sweep.mask, da.Array)
+        self.assertEqual(sweep.mask.dtype, np.dtype("uint64"))
+        np.testing.assert_array_equal(sweep.mask.compute(), masks.flag_where(~valid.compute(), masks.LEGACY_INVALID))
 
     def test_iq_mask_is_optional_and_applied_lazily(self):
         iq = IQ()

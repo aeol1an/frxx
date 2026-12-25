@@ -1,5 +1,6 @@
 from ...core import IQ, moments
 from ...core.frxxData import _FILL_VALUES
+from ...masks import SNRH_THRESHOLD, SNRV_THRESHOLD, flag_where
 
 from ...utils import findPulseBoundaries
 from .. import algs
@@ -127,12 +128,10 @@ def calculateDualPolPPIACF(
 	m.setBeamSpec(azSpacingDeg, beamOverlapDeg)
 	m.setPulseBoundaries(pulseBoundaries)
 
-	mask =  (SNRH > SNRthresholddB[0]) & \
-			(SNRV > SNRthresholddB[1]) & \
-			~np.isnan(Sh) & \
-			~np.isnan(Sv)
+	mask = (flag_where(~(SNRH > SNRthresholddB[0]), SNRH_THRESHOLD)
+			| flag_where(~(SNRV > SNRthresholddB[1]), SNRV_THRESHOLD))
 	
-	m.setMask(mask, "True if SNR below threshold or raw signal below 0.")
+	m.setMask(mask, "Flag channels that do not pass their SNR threshold.")
 
 	encoding = {
 		"dtype": "int16",
@@ -208,3 +207,7 @@ def calculateDualPolPPIACF(
 	)
 
 	return m
+
+
+# CLI
+CLI_FUNCTIONS = {"calculateDualPolPPIACF": calculateDualPolPPIACF}

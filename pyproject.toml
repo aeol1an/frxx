@@ -43,3 +43,7 @@ frxx = "frxx.cli:main"
 [project.urls]
 "Homepage" = "https://github.com/aeol1an/frxx"
 "Bug Tracker" = "https://github.com/aeol1an/frxx/issues"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py", "[!.]*_test.py"]

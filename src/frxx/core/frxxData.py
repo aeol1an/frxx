@@ -19,6 +19,7 @@ import dask.array as da
 
 import numpy as np
 import xarray as xr
+from .. import masks
 from ..utils.pathUtils import rebasePathJson
 
 if TYPE_CHECKING:
@@ -39,9 +40,8 @@ _FILL_VALUES = {
 	#"|S1": b' '
 }
 
-def _apply_mask(data, mask):
-	"""Use the validity mask without modifying the backing data."""
-	return data if mask is None else np.where(mask, data, np.nan)
+def _apply_mask(data, mask, bits=masks.FRXX_BITS):
+	return masks.apply_mask(data, mask, bits)
 
 
 class frxxData(ABC):
@@ -940,7 +940,9 @@ def _restore_number(item):
 	return item
 
 
-def _array_block(value, shape, dtype):
+def _array_block(value, shape, dtype, legacy_flag=None):
+	if legacy_flag is not None and np.asarray(value).dtype != np.dtype("uint64"):
+		value = masks.legacy_flags(np.asarray(value), legacy_flag)
 	block = np.asarray(value, dtype=dtype)
 	if block.shape != shape:
 		raise ValueError(f"Recipe returned shape {block.shape}, expected {shape}.")
@@ -963,6 +965,7 @@ def _ray_arrays(ds, variables, tasks, ray_slices):
 		shape = tuple(ds.sizes[dim] for dim in dims)
 		dtype = np.dtype(info["dtype"])
 		axis = dims.index("velocity" if ray_slices is not None else "time")
+		flag = _recipe_mask_flag(ds, name, dtype)
 		blocks = []
 		for index, task in enumerate(tasks):
 			if ray_slices is None:
@@ -970,7 +973,7 @@ def _ray_arrays(ds, variables, tasks, ray_slices):
 			else:
 				start, stop = ray_slices[index]
 				block_shape = (*shape[:axis], stop - start, *shape[axis + 1:])
-			block = d.delayed(_array_block)(task[name], block_shape, dtype)
+			block = d.delayed(_array_block)(task[name], block_shape, dtype, flag)
 			blocks.append(da.from_delayed(block, shape=block_shape, dtype=dtype))
 		if not blocks:
 			array = da.empty(shape, dtype=dtype)
@@ -1059,7 +1062,8 @@ def _restore_variables(ds, plan, missing):
 			input_ds = files[path]
 			if input_ds is None or path == plan.filePath:
 				return input_ds
-			if (field not in input_ds and field.removeprefix("m_") not in input_ds
+			if (field not in input_ds and (field.removeprefix("m_") not in input_ds
+					or (field.startswith("m_") and "mask" not in input_ds))
 					and (_RECIPE in input_ds.attrs or _RECIPE in input_ds)):
 				if path not in hydrated:
 					hydrated[path] = _prepare_dataset(input_ds)
@@ -1074,7 +1078,9 @@ def _restore_variables(ds, plan, missing):
 				deps = {key: (arg, plan._resolve_path(arg["path"]))
 						for key, arg in comp.kwargs.items() if _is_dependency(arg)}
 				if any(path == plan.filePath and arg["field"] not in ds
-					   and arg["field"].removeprefix("m_") in missing for arg, path in deps.values()):
+					   and (arg["field"].removeprefix("m_") in missing
+							or (arg["field"].startswith("m_") and "mask" in missing))
+					   for arg, path in deps.values()):
 					waiting.append(comp)
 					continue
 				fields = {name: missing.pop(name) for name in comp.retVars if name in missing}
@@ -1099,7 +1105,8 @@ def _restore_variables(ds, plan, missing):
 					for name, info in fields.items():
 						shape = tuple(ds.sizes[dim] for dim in info["dims"])
 						dtype = np.dtype(info["dtype"])
-						array = da.from_delayed(d.delayed(_array_block)(outputs[name], shape, dtype), shape, dtype)
+						flag = _recipe_mask_flag(ds, name, dtype)
+						array = da.from_delayed(d.delayed(_array_block)(outputs[name], shape, dtype, flag), shape, dtype)
 						ds[name] = xr.Variable(info["dims"], array, attrs=info["attrs"], encoding=info["encoding"])
 				else:
 					if ray_slices is None and ds.attrs["frxx_data_type"] == "spectra":
@@ -1112,13 +1119,32 @@ def _restore_variables(ds, plan, missing):
 		raise ValueError(f"No reconstruction recipe for fields: {list(missing)}")
 
 
+def _legacy_mask_flag(ds):
+	return masks.IQ_INVALID if ds.attrs.get("frxx_data_type") == "IQ" else masks.LEGACY_INVALID
+
+
+def _recipe_mask_flag(ds, name, dtype):
+	if name == "mask" and dtype == np.dtype("uint64"):
+		return _legacy_mask_flag(ds)
+	return None
+
+
+def _normalize_dataset_masks(ds):
+	field = ds.get("mask")
+	if field is not None and field.dtype != np.dtype("uint64"):
+		ds["mask"] = xr.Variable(field.dims, masks.read_flags(field, _legacy_mask_flag(ds)),
+			attrs=masks.mask_attrs(field.attrs.get("comment", "")),
+			encoding=masks.MASK_ENCODING.copy())
+	return ds
+
+
 def _prepare_dataset(dataset: xr.Dataset):
 	from ..io import DelayedCompute
 
 	ds = dataset.copy(deep=False)
 	manifest = _recipe_manifest(ds)
 	if not manifest["computations"]:
-		return ds
+		return _normalize_dataset_masks(ds)
 	plan = DelayedCompute(filePath=ds.encoding.get("source"))
 	plan._readComputations(manifest)
 	missing = {name: info for name, info in manifest.get("variables", {}).items() if name not in ds}
@@ -1130,4 +1156,4 @@ def _prepare_dataset(dataset: xr.Dataset):
 		_restore_variables(ds, plan, missing)
 	finally:
 		_OPENING.reset(token)
-	return ds
+	return _normalize_dataset_masks(ds)

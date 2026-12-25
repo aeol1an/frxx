@@ -1,4 +1,5 @@
 from typing import Optional
+from glob import glob
 from pathlib import Path
 from os.path import relpath
 import platform
@@ -24,17 +25,16 @@ def validatePath(path: str | Path, mustBeDir: bool = False) -> Path | None:
 	return normPath(p)
 
 
-def globPath(pattern: str | Path) -> list[Path]:
-	p = Path(pattern)
-	parent = p.parent if p.parent != Path() else Path(".")
-	globPattern = p.name
-	
-	verifiedDir = validatePath(parent, mustBeDir=True)
-	
-	if verifiedDir is None:
-		return []
-	
-	return sorted(normPath(match) for match in verifiedDir.glob(globPattern))
+def globPath(pattern: str | Path, *, root_dir: str | Path | None = None,
+			 recursive: bool = False, normalize: bool = True) -> list[Path]:
+	"""Match paths using shell-style globbing.
+
+	The default returns normalized paths relative to the current directory.
+	Use normalize=False to preserve the matched paths without resolving links.
+	"""
+	root = Path(root_dir) if root_dir is not None else Path(".")
+	matches = (root / match for match in glob(str(pattern), root_dir=root, recursive=recursive))
+	return sorted(normPath(match) if normalize else match for match in matches)
 
 def getPlatform() -> str:
 	system = platform.system()
@@ -237,17 +237,22 @@ def getMoments(path: Optional[str | Path]= None) -> list[Path]:
 	if path is None:
 		path = Path(".")
 
-	return globPath(Path(path)/"cfrad.*.nc")
+	return globPath("cfrad.frxxM.*.nc", root_dir=path)
 
 def getIQ(path: Optional[str | Path]= None) -> list[Path]:
 	if path is None:
 		path = Path(".")
 
-	return globPath(Path(path)/"frxxIQ.*.nc")
+	return globPath("frxxIQ.*.nc", root_dir=path)
 
 def getSpectra(path: Optional[str | Path]= None) -> list[Path]:
 	if path is None:
 		path = Path(".")
 
-	return globPath(Path(path)/"frxxSP.*.nc")
+	return globPath("frxxS.*.nc", root_dir=path)
 
+def getFrxx(path: Optional[str | Path]= None) -> list[Path]:
+	if path is None:
+		path = Path(".")
+
+	return globPath("*frxx*.nc", root_dir=path)

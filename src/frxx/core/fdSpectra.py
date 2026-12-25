@@ -13,6 +13,7 @@ import operator
 from uuid import uuid4
 
 from .frxxData import _FILL_VALUES, _apply_mask, frxxData
+from .. import masks
 from ..utils import stringUtils as su
 
 AvgStrat = Annotated[Tuple[int, int] | None, "None if no averaging, or a Tuple of (K_r, K_az)"]
@@ -70,10 +71,11 @@ class _RayBlocks(MaterializedLayer):
 class _SpectralRays(Sequence[SpectralRay]):
 	"""Index rays in the current dataset without retaining their data."""
 
-	def __init__(self, owner: "spectra", name: str, masked: bool = False):
+	def __init__(self, owner: "spectra", name: str, masked: bool = False, mask_bits: int = masks.FRXX_BITS):
 		self.owner = owner
 		self.name = name
 		self.masked = masked
+		self.mask_bits = mask_bits
 
 	def __len__(self) -> int:
 		return self.owner.ds.sizes["time"]
@@ -85,7 +87,7 @@ class _SpectralRays(Sequence[SpectralRay]):
 		ray = self._read(self.name, start, end + 1)
 		if self.masked:
 			mask = self._read("mask", start, end + 1)
-			return _apply_mask(ray, mask)
+			return _apply_mask(ray, mask, self.mask_bits)
 		return ray
 
 	def _read(self, name: str, start: int, stop: int) -> SpectralRay:
@@ -278,18 +280,15 @@ class spectra(frxxData):
 		)
 		
 		self.ds["mask"] = self._constructDataArray(
-			data = _concatenate_rays(mask),
+			data = _concatenate_rays([masks.as_flags(ray, masks.LEGACY_INVALID) for ray in mask]),
 			dims = ["range", "velocity"],
 			encoding = {
-				"dtype": "int8",
-				"_FillValue": _FILL_VALUES["int8"],
+				**masks.MASK_ENCODING,
 				"chunksizes": (len(self.ds["range"]), 3*int(np.median(self.ds["vlens"].data))),
 				# "zlib": True,
 				# "complevel": 4
 			},
-			attrs ={
-				"comment": "Boolean data mask. " + comment
-			}
+			attrs = masks.mask_attrs(comment),
 		)
 
 		self.requiredBools["mask"] = True
@@ -332,7 +331,7 @@ class spectra(frxxData):
 		self._addDataVarToList(name)
 
 	def constructFilename(self) -> str:
-		return super()._constructFilename("frxxSP")
+		return super()._constructFilename("frxxS")
 	
 	def checkRequiredFields(self):
 		super()._checkRequiredFields()
@@ -485,8 +484,8 @@ class spectra(frxxData):
 		masked = name.startswith("m_")
 		return self.getDataField(name[2:] if masked else name, masked=masked)
 
-	def getDataField(self, name: str, *, masked: bool = False) -> Sequence[SpectralRay]:
+	def getDataField(self, name: str, *, masked: bool = False, mask_bits: int = masks.FRXX_BITS) -> Sequence[SpectralRay]:
 		"""Return a named spectral field indexed by ray."""
 		if name not in self.dataVars or name not in self.ds:
 			raise AttributeError(f"'{name}' not found in dataset.")
-		return _SpectralRays(self, name, masked)
+		return _SpectralRays(self, name, masked, mask_bits)

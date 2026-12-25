@@ -27,7 +27,8 @@ def plotRangeDoppler(
     aspectRatioWH: float = np.sqrt(2),
     cmap: Union[str, Colormap] = 'Carbone42',
     clims: Tuple[Number, Number, int] | None = None,
-    backend: bool = True
+    backend: bool = True,
+    dpi: Number = 300
 ):
     #import pyart
     import cmweather
@@ -51,9 +52,9 @@ def plotRangeDoppler(
 
     if backend:
         from matplotlib import pyplot as plt
-        fig = plt.figure(figsize=(width, width*aspectRatio), dpi=300)
+        fig = plt.figure(figsize=(width, width*aspectRatio), dpi=dpi)
     else:
-        fig = Figure(figsize=(width, width*aspectRatio), dpi=300)
+        fig = Figure(figsize=(width, width*aspectRatio), dpi=dpi)
         
     axFrac = 0.75
     start = (1-axFrac)/2
@@ -145,4 +146,6 @@ def plotRangeDoppler(
     ])
     fieldTxt.set_zorder(10)
     
-    return fig, ax, plot, cb
+    ax.callbacks.connect("ylim_changed", lambda changed: ax2.set_ylim(changed.get_ylim()))
+    xx, yy = np.meshgrid(velMS, rangesKM)
+    return fig, ax, plot, cb, (xx, yy)

@@ -1,5 +1,6 @@
 from ...core import IQ, moments, spectra
 from ...core.frxxData import _FILL_VALUES
+from ...masks import SNRH_THRESHOLD, SNRV_THRESHOLD, flag_where
 
 from ...utils import findPulseBoundaries
 from ...utils import stringUtils as su
@@ -45,11 +46,8 @@ def _processRay(
 
 	h, v, d, r = algs.bootstrapDPSD.processRay_S(iqhs, iqvs, window, nBootstraps, K, NFT)
 
-	m = ((h-noisehDB) > SNRHThreshold) & \
-		((v-noisevDB) > SNRVThreshold) & \
-		~np.isnan(h) & \
-		~np.isnan(h) & \
-		~np.isnan(h)
+	m = (flag_where(~((h - noisehDB) > SNRHThreshold), SNRH_THRESHOLD)
+		 | flag_where(~((v - noisevDB) > SNRVThreshold), SNRV_THRESHOLD))
 	return (np.ascontiguousarray(h), np.ascontiguousarray(v),
 			np.ascontiguousarray(d), np.ascontiguousarray(r), np.ascontiguousarray(m))
 
@@ -97,7 +95,7 @@ def processRays(
 
 	results = []
 	for product in range(5):
-		dt = np.float32 if product != 4 else np.bool_
+		dt = np.float32 if product != 4 else np.uint64
 		chunks = [
 			da.from_delayed(
 				rays[az][product].astype(dt, copy=False, pure=True), #type: ignore
@@ -124,7 +122,11 @@ def calculatePPIDPSD(
 	out_PSDH: str = "PSDH", out_PSDV: str = "PSDV",
 	out_sZDR: str = "sZDR", out_sRHOHV: str = "sRHOHV",
 ) -> spectra:
-	"""Calculate PPI spectra from a named IQ field."""
+	"""Calculate PPI spectra from a named IQ field.
+
+	Use pulse grouping from moments, or set the azimuth spacing and beam
+	overlap directly. Without moments, these default to 1 and 0 degrees.
+	"""
 	if m is None:
 		if azSpacingDeg is None:
 			azSpacingDeg = 1.0
@@ -238,7 +240,7 @@ def calculatePPIDPSD(
 		NFT if NFT > 0 else None, None, nBootstraps)
 	s.setPulseBoundaries(pulseBoundaries)
 
-	s.setMask(mask, "True if SNR below threshold or linear PSDs, ZDR below 0.")
+	s.setMask(mask, "Flag channels that do not pass their SNR threshold.")
 
 	encoding = {
 		"dtype": "int16",
@@ -277,3 +279,8 @@ def calculatePPIDPSD(
 		s.load()
 
 	return s
+
+
+# CLI
+CLI_FUNCTIONS = {"calculatePPIDPSD": calculatePPIDPSD}
+CLI_INPUT_ALTERNATIVES = {"calculatePPIDPSD": ("m", ("azSpacingDeg", "beamOverlapDeg"))}

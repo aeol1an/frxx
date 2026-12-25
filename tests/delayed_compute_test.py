@@ -7,11 +7,13 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import dask.array as da
+from netCDF4 import Dataset
 import numpy as np
 import xarray as xr
 
 from frxx.core import IQ, moments
 from frxx.cli import main
+from frxx import masks
 from frxx.io import DelayedCompute, frxxDataFromFile
 from frxx.utils.pathUtils import jsonToPath, pathToJson, rebasePathJson, resolveFilePath
 
@@ -68,6 +70,40 @@ def _product(*fields):
 
 
 class DelayedComputeTest(TestCase):
+    def test_legacy_iq_validity_reads_as_generic_invalidity(self):
+        with TemporaryDirectory() as directory:
+            filename = Path(directory) / "frxxIQ.legacy.nc"
+            _write_iq(filename)
+            validity = np.array([[1, 0, 1, 1], [0, 1, 1, 0]], dtype=np.int8)
+            with Dataset(filename, "r+") as disk:
+                disk.createVariable("mask", "i1", ("range", "time"))[:] = validity
+            with frxxDataFromFile(filename).ds as ds:
+                self.assertEqual(ds["mask"].dtype, np.dtype("uint64"))
+                np.testing.assert_array_equal(ds["mask"].values,
+                                              masks.flag_where(validity == 0, masks.IQ_INVALID))
+
+    def test_iq_mask_flags_round_trip_without_losing_bit_63(self):
+        with TemporaryDirectory() as directory:
+            filename = Path(directory) / "frxxIQ.flags.nc"
+            iq = IQ()
+            _set_metadata(iq, 4)
+            iq.setCal([1])
+            iq.setSourceFile("hardware")
+            iq.addDataField("iq", np.ones((1, 2, 4, 2), dtype=np.float32), {}, {})
+            flags = np.array([[0, masks.IQ_INVALID, 1 << 63, masks.ALL_BITS], [0, 0, 0, 0]], dtype=np.uint64)
+            iq.setMask(flags)
+            iq.save(filename)
+            with xr.open_dataset(filename, decode_times=False, decode_timedelta=False) as disk:
+                self.assertEqual(disk["mask"].dtype, np.dtype("uint64"))
+                np.testing.assert_array_equal(disk["mask"].values, flags)
+            reopened = frxxDataFromFile(filename)
+            try:
+                filtered = reopened.getIQ(masked=True, mask_bits=masks.IQ_INVALID).compute()
+                np.testing.assert_array_equal(np.isnan(filtered), [[False, True, False, True],
+                                                                    [False, False, False, False]])
+            finally:
+                reopened.ds.close()
+
     def test_cli_resolves_only_requested_fields_and_can_omit_them_again(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()

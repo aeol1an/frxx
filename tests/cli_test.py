@@ -11,10 +11,24 @@ from unittest.mock import Mock, patch
 from netCDF4 import Dataset
 
 from frxx.cli import _RAW_DECODERS, main
-from frxx.utils.pathUtils import pathToJson, resolveFilePath
+from frxx.utils.pathUtils import globPath, normPath, pathToJson, resolveFilePath
 
 
 class CLITest(TestCase):
+    def test_glob_path_excludes_hidden_matches_and_supports_recursive_patterns(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "input [raw]"
+            visible = root / "data"
+            hidden = root / ".hidden"
+            visible.mkdir(parents=True)
+            hidden.mkdir()
+            sample = visible / "frxxIQ.scan.nc"
+            sample.touch()
+            (visible / "._frxxIQ.scan.nc").touch()
+            (hidden / "frxxIQ.hidden.nc").touch()
+            self.assertEqual(globPath("**/*frxx*.nc", root_dir=root, recursive=True), [normPath(sample)])
+            self.assertEqual(globPath("**/*frxx*.nc", root_dir=root, recursive=True, normalize=False), [sample])
+
     def test_variable_edit_confirms_same_resolved_directory(self):
         with TemporaryDirectory() as directory:
             source = Path(directory).resolve() / "source"
@@ -55,9 +69,9 @@ class CLITest(TestCase):
 
     def test_action_options_are_rejected_under_other_actions(self):
         cases = [
-            (["--fromraw", "rk", "scan.rkc", "--iqpath", "inputs"], "--iqpath", "--rebase"),
+            (["--fromraw", "rk", "scan.rkc", "--iqpath", "inputs"], "--iqpath", "--rebase or --process"),
             (["--rebase", ".", "--copyiq"], "--copyiq", "--fromraw"),
-            (["--dest", "out"], "--dest", "--fromraw or --qciq or --resolvevars or --omitvars"),
+            (["--dest", "out"], "--dest", "--fromraw or --qciq or --resolvevars or --omitvars or --process"),
             (["--qciq", "--source", "inputs"], "--source", "--resolvevars or --omitvars"),
         ]
         for args, option, owner in cases:

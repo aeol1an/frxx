@@ -1,7 +1,10 @@
 python_sources = files(
     '__init__.py',
     '_backend.py',
-    'cli.py'
+    'cli.py',
+    'config.py',
+    '_registry.py',
+    'masks.py'
 )
 
 py.install_sources(

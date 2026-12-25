@@ -1,1 +1,1 @@
-from .readIQ import rkcfile, readIQ
+from .readIQ import rkcfile, readIQ, readIQBlock

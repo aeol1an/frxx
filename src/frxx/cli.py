@@ -1,22 +1,34 @@
 import argparse
-from glob import glob
 import json
 from pathlib import Path
 import sys
 import warnings
 
+from . import _registry
+from .config import USER_CONFIG
 from .utils import pathUtils
+
+_RAW_DECODERS = _registry.BUILTIN_READERS
 
 
 _RECIPE = "frxx_delayed_compute"
 _FRXX_PATTERN = "*frxx*.nc"
 _SHARED_OPTIONS = {
 	"dest": {"flags": ("--dest",), "type": Path, "metavar": "DIR",
-			 "help": "Output directory. Defaults to ./frxxIQ for conversion and QC, or the source directory for variable edits."},
+			 "help": "Output directory. See the selected action for its default."},
 	"source_dir": {"flags": ("--source",), "type": Path, "metavar": "DIR",
 				   "help": "Input directory for --resolvevars or --omitvars (default: current directory)."},
 }
 _VAR_OPTIONS = {name: _SHARED_OPTIONS[name] for name in ("source_dir", "dest")}
+
+_DATA_PATH_OPTIONS = {
+	"IQ": {"flags": ("--iqpath",), "type": Path, "metavar": "DIR",
+		   "help": "Path to frxx IQ input or a new IQ dependency directory."},
+	"moments": {"flags": ("--momentpath",), "type": Path, "metavar": "DIR",
+			"help": "Path to frxx moments input or a new moment dependency directory."},
+	"spectra": {"flags": ("--spectrapath",), "type": Path, "metavar": "DIR",
+			"help": "Path to frxx spectra input or a new spectra dependency directory."},
+}
 
 # Keys inside each action are argparse destinations. The rebase keys also
 # match the dependency types used in the file headers.
@@ -29,30 +41,18 @@ _COMMAND_OPTIONS = {
 	"rebase": {
 		"source": {"flags": ("--sourcefilepath", "-sourcefilepath"), "type": Path, "metavar": "DIR",
 				   "help": "New directory for original raw source files."},
-		"IQ": {"flags": ("--iqpath",), "type": Path, "metavar": "DIR",
-			   "help": "New directory for frxx IQ dependencies."},
-		"moments": {"flags": ("--momentpath",), "type": Path, "metavar": "DIR",
-					"help": "New directory for moment dependencies."},
-		"spectra": {"flags": ("--spectrapath",), "type": Path, "metavar": "DIR",
-					"help": "New directory for spectra dependencies."},
+		**_DATA_PATH_OPTIONS,
 	},
 	"qciq": {"dest": _SHARED_OPTIONS["dest"]},
 	"resolvevars": _VAR_OPTIONS,
 	"omitvars": _VAR_OPTIONS,
+	"process": {
+		"out": {"flags": ("-o", "--out"), "nargs": 2, "metavar": ("FORMAT", "FUNCTION"),
+				"help": "Select iq, spectra, or moments and a module.function."},
+		"dest": _SHARED_OPTIONS["dest"],
+		**_DATA_PATH_OPTIONS,
+	},
 }
-
-
-def _read_rk(path: Path, copy_iq: bool, **kwargs):
-	from .io.decoders.rk import readIQ
-
-	iq = readIQ(path, **{"copy": copy_iq, **kwargs})
-	source, = json.loads(iq.ds.attrs["source_files"])["files"]
-	block_kwargs = {**(kwargs.get("reader_kwargs") or {}), "path": source["file"], "ranges": source["idx"]}
-	return iq, "frxx.io.decoders.rk.readIQ.readIQBlock", block_kwargs
-
-
-# Each decoder returns the IQ object, its delayed reader, and reader kwargs.
-_RAW_DECODERS = {"rk": _read_rk}
 
 
 def _convert_raw(reader, path: Path, dest: Path, copy_iq: bool, *,
@@ -82,7 +82,7 @@ def _from_raw(reader, patterns: list[str], dest: Path, copy_iq: bool, *,
 	failed = False
 	for pattern in patterns:
 		path = Path(pattern).expanduser()
-		matches = [path] if path.is_file() else sorted(Path(name) for name in glob(str(path), recursive=True))
+		matches = [path] if path.is_file() else pathUtils.globPath(path, recursive=True, normalize=False)
 		files = [match.resolve() for match in matches if match.is_file()]
 		if not files:
 			print(f"No input files matched {pattern!r}.", file=sys.stderr)
@@ -94,7 +94,7 @@ def _from_raw(reader, patterns: list[str], dest: Path, copy_iq: bool, *,
 	for path in inputs:
 		try:
 			_convert_raw(reader, path, dest, copy_iq, verbose=verbose, reader_kwargs=reader_kwargs)
-		except (OSError, TypeError, ValueError, RuntimeError) as error:
+		except (OSError, TypeError, ValueError, RuntimeError, ImportError, KeyError, IndexError) as error:
 			print(f"{path}: {error}", file=sys.stderr)
 			failed = True
 	return int(failed)
@@ -187,9 +187,8 @@ def _rebase_file(filename: Path, directories: dict[str, Path]) -> set[Path]:
 
 
 def _frxx_files(directory: Path) -> list[Path]:
-	"""Find frxx NetCDF files, skipping macOS AppleDouble sidecars."""
-	return sorted(path for path in directory.glob(_FRXX_PATTERN)
-				  if not path.name.startswith("._") and path.is_file())
+	return [path for path in pathUtils.globPath(_FRXX_PATTERN, root_dir=directory, normalize=False)
+			if path.is_file()]
 
 
 def _rebase(directory: Path, directories: dict[str, Path]) -> int:
@@ -287,6 +286,25 @@ def _edit_variables(source: Path, dest: Path, fields: list[str], *, materialize:
 	return int(failed)
 
 
+def _configure_extensions(parser, args):
+	try:
+		if args["addpath"] is not None:
+			print(f"Added import path {USER_CONFIG.add_path(args['addpath'])}")
+		elif args["registerproc"] is not None:
+			from .proc._cli import validate_processor
+
+			kind, function = args["registerproc"]
+			module = _registry.register_processor(kind, function, validate_processor)
+			print(f"Registered {kind} processor {function} from {getattr(module, '__file__', module.__name__)}")
+		else:
+			name, target = args["registerdecoder"]
+			module = _registry.register_decoder(name, target)
+			print(f"Registered decoder {name} from {getattr(module, '__file__', module.__name__)}")
+	except (ImportError, OSError, AttributeError, NameError, TypeError, ValueError, argparse.ArgumentError) as error:
+		parser.error(str(error))
+	return 0
+
+
 def _add_options(parser, options):
 	for dest, spec in options.items():
 		flags = spec["flags"]
@@ -296,16 +314,26 @@ def _add_options(parser, options):
 
 def main(argv: list[str] | None = None) -> int:
 	parser = argparse.ArgumentParser(
-		description="Convert and QC raw IQ, edit stored frxx fields, or rebase frxx file links.",
-		epilog="With --fromraw, extra --name VALUE options go to the selected decoder.",
+		description="Convert and QC raw IQ, process radar data, edit stored fields, or rebase file links.",
+		epilog=("With --fromraw, extra --name VALUE options go to the selected decoder. "
+				"For algorithm options, use --process --out FORMAT FUNCTION --help."),
+		add_help=False,
 		allow_abbrev=False,
 	)
+	parser.add_argument("-h", "--help", action="store_true", help="Show this help message and exit.")
 	parser.add_argument("-v", "--verbose", action="store_true", help="Show progress messages.")
 	_add_options(parser, _SHARED_OPTIONS)
 	commands = parser.add_mutually_exclusive_group()
-	decoders = ", ".join(_RAW_DECODERS)
+	commands.add_argument("-p", "--process", action="store_const", const=True,
+						  help="Process frxx files with a radar algorithm.")
+	commands.add_argument("--addpath", type=Path, metavar="DIR",
+						  help="Append a directory to the configured Python import paths.")
+	commands.add_argument("--registerproc", nargs=2, metavar=("FORMAT", "FUNCTION"),
+						  help="Register a processor using a dotted Python function name.")
+	commands.add_argument("--registerdecoder", nargs=2, metavar=("NAME", "MODULE"),
+						  help="Register a decoder module that provides readIQ and readIQBlock.")
 	commands.add_argument("--fromraw", nargs="+", metavar="ARG",
-						  help=f"Convert raw inputs. Specify a decoder ({decoders}), then one or more files or globs.")
+						  help="Convert raw inputs. Specify a decoder (such as rk), then files or globs.")
 	commands.add_argument("-r", "--rebase", nargs="?", const=Path("."), type=Path, metavar="DIR",
 						  help="Update links in *frxx*.nc files in DIR (default: current directory).")
 	commands.add_argument("--qciq", nargs="?", const=Path("."), type=Path, metavar="DIR",
@@ -315,14 +343,19 @@ def main(argv: list[str] | None = None) -> int:
 	commands.add_argument("--omitvars", nargs="+", metavar="VAR",
 						  help="Drop the named stored fields that have saved recipes.")
 	for action, options in _COMMAND_OPTIONS.items():
-		options = {key: spec for key, spec in options.items() if key not in _SHARED_OPTIONS}
+		options = {key: spec for key, spec in options.items()
+				   if key not in _SHARED_OPTIONS and (action != "process" or key not in _DATA_PATH_OPTIONS)}
 		if options:
-			_add_options(parser.add_argument_group(f"--{action} options"), options)
+			label = "--rebase and --process input paths" if action == "rebase" else f"--{action} options"
+			_add_options(parser.add_argument_group(label), options)
 
 	parsed, remaining = parser.parse_known_args(argv)
 	args = vars(parsed)
 	action = next((name for name in _COMMAND_OPTIONS if args[name] is not None), None)
-	if remaining and action != "fromraw":
+	if args["help"] and action != "process":
+		parser.print_help()
+		parser.exit()
+	if remaining and action not in ("fromraw", "process"):
 		parser.error(f"unrecognized arguments: {' '.join(remaining)}")
 	active_options = _COMMAND_OPTIONS.get(action, {})
 	for owner, options in _COMMAND_OPTIONS.items():
@@ -336,6 +369,22 @@ def main(argv: list[str] | None = None) -> int:
 			parser.error(f"{flag} can only be used with {owners}.")
 	options = {dest: args[dest] for dest in active_options if dest in args}
 
+	if any(args[name] is not None for name in ("addpath", "registerproc", "registerdecoder")):
+		return _configure_extensions(parser, args)
+
+	if action == "process":
+		from .proc._cli import run
+
+		selection = options.pop("out", None)
+		algorithm_args = [
+			f"{active_options[key]['flags'][-1]}={value}" for key, value in options.items()
+		]
+		if args["verbose"]:
+			algorithm_args.append("--verbose")
+		if args["help"]:
+			algorithm_args.append("--help")
+		return run(parser, selection, algorithm_args + remaining)
+
 	if action in ("resolvevars", "omitvars"):
 		source = options.get("source_dir", Path(".")).expanduser().resolve()
 		dest = options.get("dest", source).expanduser().resolve()
@@ -346,7 +395,16 @@ def main(argv: list[str] | None = None) -> int:
 
 	if action == "fromraw":
 		decoder, *patterns = args[action]
-		if decoder not in _RAW_DECODERS:
+		try:
+			targets = _registry.decoder_names()
+		except (OSError, ValueError) as error:
+			parser.error(str(error))
+		if decoder in _RAW_DECODERS:
+			reader = _RAW_DECODERS[decoder]
+		elif decoder in targets:
+			reader = _registry.decoder_reader(targets[decoder])
+		else:
+			decoders = ", ".join(dict.fromkeys([*_RAW_DECODERS, *targets]))
 			parser.error(f"Unknown decoder {decoder!r}. Supported decoders: {decoders}.")
 		files, reader_kwargs = _parse_reader_args(parser, remaining)
 		patterns.extend(files)
@@ -354,7 +412,7 @@ def main(argv: list[str] | None = None) -> int:
 			parser.error(f"--fromraw {decoder} requires at least one input file or glob.")
 		dest = options.get("dest", Path("frxxIQ")).expanduser()
 		try:
-			return _from_raw(_RAW_DECODERS[decoder], patterns, dest, options.get("copyiq", False),
+			return _from_raw(reader, patterns, dest, options.get("copyiq", False),
 							 verbose=args["verbose"], reader_kwargs=reader_kwargs)
 		except OSError as error:
 			print(error, file=sys.stderr)

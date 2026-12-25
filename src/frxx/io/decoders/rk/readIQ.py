@@ -290,33 +290,31 @@ class rkcfile:
             filters = []
             tones = []
             for i in range(self.header['waveform']['count']):
-                tmp = []
-                for j in range(self.header['waveform']['filterCounts'][i]):
-                    w = np.memmap(self.filename, mode='r', offset=offset,
-                        shape=(self.header['waveform']['filterCounts'][i],),
-                        dtype=np.dtype([
-                            ('name', 'uint32'),
-                            ('origin', 'uint32'),
-                            ('length', 'uint32'),
-                            ('inputOrigin', 'uint32'),
-                            ('outputOrigin', 'uint32'),
-                            ('maxDataLength', 'uint32'),
-                            ('subCarrierFrequency', 'f4'),
-                            ('sensitivityGain', 'f4'),
-                            ('filterGain', 'f4'),
-                            ('fullScale', 'f4'),
-                            ('lowerBoundFrequency', 'f4'),
-                            ('upperBoundFrequency', 'f4'),
-                            ('padding', 'uint8', (16,))
-                        ])
-                    )
-                    for filter in w:
-                        filter = {field: filter[field] for field in filter.dtype.names}
-                        del filter['padding']
-                        tmp.append(filter)
-                    offset += self.constants['RKFilterAnchorSize']
-                filters += tmp
-                
+                filter_count = int(self.header['waveform']['filterCounts'][i])
+                w = np.memmap(self.filename, mode='r', offset=offset,
+                    shape=(filter_count,),
+                    dtype=np.dtype([
+                        ('name', 'uint32'),
+                        ('origin', 'uint32'),
+                        ('length', 'uint32'),
+                        ('inputOrigin', 'uint32'),
+                        ('outputOrigin', 'uint32'),
+                        ('maxDataLength', 'uint32'),
+                        ('subCarrierFrequency', 'f4'),
+                        ('sensitivityGain', 'f4'),
+                        ('filterGain', 'f4'),
+                        ('fullScale', 'f4'),
+                        ('lowerBoundFrequency', 'f4'),
+                        ('upperBoundFrequency', 'f4'),
+                        ('padding', 'uint8', (16,))
+                    ])
+                )
+                for anchor in w:
+                    filters.append({
+                        field: anchor[field] for field in w.dtype.names if field != 'padding'
+                    })
+                offset += filter_count * self.constants['RKFilterAnchorSize']
+
                 depth = self.header['waveform']['depth']
                 w2 = np.memmap(self.filename, mode='r', offset=offset, shape=(1,),
                     dtype=np.dtype([
@@ -326,7 +324,7 @@ class rkcfile:
                 )
                 offset += 2 * depth * (4 + 2)
                 x = w2[0]['samples']
-                y = w2[0]['iSamples']
+                y = w2[0]['iSamples'].astype(np.float32)
                 gsamp = {
                     'samples': x[:,0] + 1j*x[:,1],
                     'iSamples': y[:,0] + 1j*y[:,1],  

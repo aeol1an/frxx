@@ -26,3 +26,8 @@ def set_backend(backend: str):
         BACKEND = Backend.CPU
     else:
         BACKEND = detect_backend(prefer="torch")
+
+
+from . import config
+
+config.USER_CONFIG.initialize()

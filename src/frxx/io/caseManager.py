@@ -11,6 +11,7 @@ import xarray as xr
 import json
 
 from ..core import IQ, moments, spectra
+from .. import masks
 from ..core.frxxData import _apply_mask, _json_metadata, _recipe_manifest, _restore_number
 from ..utils import pathUtils as pu
 from ..utils import stringUtils as su
@@ -205,6 +206,9 @@ class DelayedCompute:
 		pol = arg.get("pol")
 		if dtype == "IQ":
 			if index is None:
+				if name == "mask":
+					field = source[name] if pol is None else source[name].isel(pol=pol, missing_dims="ignore")
+					return masks.read_flags(field, masks.IQ_INVALID)
 				return IQ._getIQ(source, name, pol=pol, masked=masked, pulses=slice(None))
 			if owner is None:
 				raise ValueError("IQ ray dependencies require a declaring dataset.")
@@ -218,7 +222,13 @@ class DelayedCompute:
 				raise ValueError("IQ ray dependencies require pulse_boundaries on the declaring product.")
 			if not 0 <= start < stop <= source.sizes["time"]:
 				raise IndexError(f"IQ pulse bounds [{start}, {stop}) are outside the source file.")
-			return IQ._getIQ(source, name, pol=pol, masked=masked, pulses=slice(start, stop))
+			pulses = slice(start, stop)
+			if name == "mask":
+				field = source[name].isel(time=pulses)
+				if pol is not None:
+					field = field.isel(pol=pol, missing_dims="ignore")
+				return masks.read_flags(field, masks.IQ_INVALID)
+			return IQ._getIQ(source, name, pol=pol, masked=masked, pulses=pulses)
 		if pol is not None:
 			raise ValueError("pol can only be set for IQ dependencies.")
 		if index is None:
@@ -229,7 +239,12 @@ class DelayedCompute:
 		else:
 			indexer = {"time": index}
 		ray = source[name].isel(indexer).data
-		return _apply_mask(ray, source["mask"].isel(indexer).data) if masked else ray
+		if name == "mask":
+			return masks.read_flags(source[name].isel(indexer), masks.LEGACY_INVALID)
+		if masked:
+			flags = masks.read_flags(source["mask"].isel(indexer), masks.LEGACY_INVALID)
+			return _apply_mask(ray, flags)
+		return ray
 
 	def computeRay(self, index: int, fields: Sequence[str] | None = None) -> dict:
 		"""Compute selected products for one ray using only its input data."""

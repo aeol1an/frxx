@@ -91,3 +91,7 @@ def addFields(
 
 	if not delayed:
 		m.load(outputs)
+
+
+# CLI
+CLI_FUNCTIONS = {"addFields": addFields}

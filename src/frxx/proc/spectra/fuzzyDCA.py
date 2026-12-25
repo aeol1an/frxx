@@ -139,3 +139,7 @@ def addFields(
 		s.load(outputs)
 
 	return
+
+
+# CLI
+CLI_FUNCTIONS = {"addFields": addFields}

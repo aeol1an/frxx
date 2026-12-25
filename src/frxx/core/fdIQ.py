@@ -13,6 +13,7 @@ import warnings
 from datetime import datetime
 
 from ..utils import pathUtils, SourceFile, cfUtils
+from .. import masks
 from .frxxData import _FILL_VALUES, _apply_mask, frxxData
 
 _IQ_DIMS = ("pol", "range", "time", "iqdim")
@@ -189,16 +190,18 @@ class IQ(frxxData):
 		)
 		self._addDataVarToList(name)
 
-	def setMask(self, mask: NDArray[np.bool_] | da.Array, comment: str = ""):
-		"""Set a shared (range, time) or per-polarization validity mask."""
+	def setMask(self, mask: NDArray | da.Array, comment: str = ""):
+		"""Set shared or per-polarization exclusion flags."""
+		if mask.ndim not in (2, 3):
+			raise ValueError("IQ mask must have shape (range, time) or (pol, range, time).")
 		dims = ("range", "time") if mask.ndim == 2 else ("pol", "range", "time")
 		if mask.shape != tuple(self.ds.sizes[dim] for dim in dims):
 			raise ValueError("IQ mask must have shape (range, time) or (pol, range, time).")
 		self.ds["mask"] = self._constructDataArray(
-			data=mask.astype(bool, copy=False),
+			data=masks.as_flags(mask, masks.IQ_INVALID),
 			dims=list(dims),
-			attrs={"comment": "Boolean data mask. " + comment},
-			encoding={"dtype": "int8", "_FillValue": _FILL_VALUES["int8"]},
+			attrs=masks.mask_attrs(comment),
+			encoding=masks.MASK_ENCODING.copy(),
 		)
 
 	def constructFilename(self) -> str:
@@ -231,22 +234,21 @@ class IQ(frxxData):
 	
 	def _concat_data(self, other: "IQ") -> xr.Dataset:
 		datasets = (self.ds, other.ds)
-		masks = [ds["mask"] for ds in datasets if "mask" in ds]
-		if not masks:
+		fields = [ds["mask"] for ds in datasets if "mask" in ds]
+		if not fields:
 			return cfUtils.cfConcat(*datasets)
-
-		per_pol = any("pol" in mask.dims for mask in masks)
+		per_pol = any("pol" in field.dims for field in fields)
 		inputs = []
 		for ds in datasets:
-			if "mask" in ds:
-				mask = ds["mask"]
-			else:
+			field = ds.get("mask")
+			if field is None:
 				shape = (ds.sizes["range"], ds.sizes["time"])
-				mask = xr.DataArray(np.broadcast_to(True, shape), dims=("range", "time"))
-				mask.encoding = masks[0].encoding.copy()
-			if per_pol and "pol" not in mask.dims:
-				mask = mask.expand_dims(pol=ds["pol"])
-			inputs.append(ds.assign(mask=mask))
+				field = xr.DataArray(np.broadcast_to(np.uint64(0), shape), dims=("range", "time"),
+									 attrs=fields[0].attrs)
+				field.encoding = masks.MASK_ENCODING.copy()
+			if per_pol and "pol" not in field.dims:
+				field = field.expand_dims(pol=ds["pol"])
+			inputs.append(ds.assign(mask=field))
 		return cfUtils.cfConcat(*inputs)
 
 	def concat(self, other: "IQ") -> "IQ":
@@ -393,41 +395,44 @@ class IQ(frxxData):
 
 	@property
 	def mask(self) -> NDArray | da.Array | None:
-		"""The optional IQ validity mask. A missing mask means all samples are valid."""
+		"""The optional IQ exclusion flags."""
 		if "mask" in self.ds:
-			return self.ds["mask"].data.astype(bool, copy=False)
+			return self.ds["mask"].data
 		return None
 
 	def getIQ(self, name: str = "iq", *, pol: int | None = None, masked: bool = False,
-			pulses: slice | None = None):
+			pulses: slice | None = None, mask_bits: int = masks.FRXX_BITS):
 		"""Read complex samples from a named field. Pulse slices retain their axes."""
-		return self._getIQ(self.ds, name, pol=pol, masked=masked, pulses=pulses)
+		return self._getIQ(self.ds, name, pol=pol, masked=masked, pulses=pulses, mask_bits=mask_bits)
 
 	@staticmethod
-	def _getIQ(ds: xr.Dataset, name: str, *, pol: int | None, masked: bool, pulses: slice | None):
+	def _getIQ(ds: xr.Dataset, name: str, *, pol: int | None, masked: bool, pulses: slice | None,
+			   mask_bits: int = masks.FRXX_BITS):
 		if name not in ds.data_vars or ds[name].dims != _IQ_DIMS:
 			raise ValueError(f"IQ field {name!r} is missing or does not have dimensions {_IQ_DIMS}.")
 		data = ds[name]
-		mask = ds.get("mask") if masked else None
 		if pulses is not None:
 			data = data.isel(time=pulses)
-			if mask is not None:
-				mask = mask.isel(time=pulses)
 		if pol == 1 and data.sizes["pol"] != 2:
 			raise ValueError("Vertical channel IQ is available only for dual-pol data.")
 		if pol is None and data.sizes["pol"] == 1:
 			pol = 0
 		if pol is not None:
 			data = data.isel(pol=pol)
-			if mask is not None:
-				mask = mask.isel(pol=pol, missing_dims="ignore")
 		samples = data.data.astype(np.float32, copy=False)
 		if (masked or pulses is not None) and isinstance(samples, da.Array):
 			samples = samples.rechunk({samples.ndim - 1: 2})
 		else:
 			samples = np.ascontiguousarray(samples)
 		complex_samples = samples.view(np.complex64).squeeze(axis=-1)
-		result = _apply_mask(complex_samples, mask.data if mask is not None else None)
+		field = ds.get("mask") if masked else None
+		result = complex_samples
+		if field is not None:
+			if pulses is not None:
+				field = field.isel(time=pulses)
+			if pol is not None:
+				field = field.isel(pol=pol, missing_dims="ignore")
+			result = _apply_mask(result, masks.read_flags(field, masks.IQ_INVALID), mask_bits)
 		return result if pulses is not None else result.squeeze()
 
 	@property

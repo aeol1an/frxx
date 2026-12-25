@@ -47,14 +47,14 @@ spectra = {
 		'title': 'Power Spectra (dB)',
 		'shortTitle': 'sS$_H$',
 		'ranges': (0, 75, 5),
-		'cmap': 'pyart_Carbone42',
+		'cmap': 'Carbone42',
 		'units': 'dB'
 	},
 	'SNRH': {
 		'title': 'Spectral Horizontal Signal to Noise Ratio (dB)',
 		'shortTitle': 'sSNR$_V$',
 		'ranges': (0, 75, 5),
-		'cmap': 'pyart_Carbone42',
+		'cmap': 'Carbone42',
 		'units': 'dB'
 	},
 	'ZDR': {
@@ -77,14 +77,14 @@ spectra = {
         'title': 'Spectral Variance of\nDifferential Reflectivity (dB$^2$)',
         'shortTitle': '$\\sigma^2$sZDR',
         'ranges': (0, 50, 5),
-        'cmap': 'pyart_Carbone42',
+        'cmap': 'Carbone42',
         'units': 'dB$^2$'
     },
     'RHVVAR': {
         'title': 'Spectral Variance of\nCorrelation Coefficient',
         'shortTitle': '$\\sigma^2$s$\\rho_{HV}$',
         'ranges': (0, 0.25, 5),
-        'cmap': 'pyart_Carbone42',
+        'cmap': 'Carbone42',
         'units': ''
     },
     'RAGG': {

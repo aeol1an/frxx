@@ -7,6 +7,7 @@ from numpy.typing import NDArray
 import json
 
 from .frxxData import _FILL_VALUES, _apply_mask, frxxData
+from .. import masks
 from ..utils import stringUtils as su
 
 class moments(frxxData):
@@ -98,20 +99,15 @@ class moments(frxxData):
 
 		self.requiredBools["SNR_threshold"] = True
 
-	def setMask(self, mask: NDArray[np.bool_], comment: str):
+	def setMask(self, mask: NDArray, comment: str):
 		if mask.shape != (len(self.ds["time"]), len(self.ds["range"])):
 			raise ValueError("Mask shape doesnn't match data shape.")
 		
 		self.ds["mask"] = self._constructDataArray(
-			data = mask,
+			data = masks.as_flags(mask, masks.LEGACY_INVALID),
 			dims = ["time", "range"],
-			encoding = {
-				"dtype": "int8",
-				"_FillValue": _FILL_VALUES["int8"]
-			},
-			attrs ={
-				"comment": "Boolean data mask. " + comment
-			}
+			encoding = masks.MASK_ENCODING.copy(),
+			attrs = masks.mask_attrs(comment),
 		)
 		
 		self.requiredBools["mask"] = True
@@ -174,13 +170,13 @@ class moments(frxxData):
 	
 	@property
 	def mask(self) -> NDArray:
-		return self.ds["mask"].data.astype(bool, copy=False)
+		return self.ds["mask"].data
 	
 	def __getattr__(self, name):
 		masked = name.startswith("m_")
 		return self.getDataField(name[2:] if masked else name, masked=masked)
 
-	def getDataField(self, name: str, *, masked: bool = False):
+	def getDataField(self, name: str, *, masked: bool = False, mask_bits: int = masks.FRXX_BITS):
 		"""Return a named moment field, optionally with its validity mask applied."""
 		if name in self.nonDataVars:
 			raise ValueError("Non data variables have their own attribute getters.")
@@ -188,6 +184,6 @@ class moments(frxxData):
 			raise ValueError("Attribute not found in dataset.")
 		
 		if masked:
-			return _apply_mask(self.ds[name].data, self.mask)
+			return _apply_mask(self.ds[name].data, self.mask, mask_bits)
 		self.ds[name].data = np.ascontiguousarray(self.ds[name].data)
 		return self.ds[name].data
