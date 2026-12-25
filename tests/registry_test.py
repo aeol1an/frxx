@@ -87,6 +87,10 @@ def test_custom_processor_and_decoder_round_trip(tmp_path, config, capsys):
         values["processors"].clear()
         values["decoders"].clear()
         config.write(values)
+        # Older configs can still carry imports. Startup must ignore them.
+        values["imports"] = [name]
+        config.path.write_text(json.dumps(values), encoding="utf-8")
+        assert "imports" not in config.read()
         subprocess.run(
             [sys.executable, "-c", dedent("""
                 import sys

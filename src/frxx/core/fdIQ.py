@@ -17,6 +17,41 @@ from .. import masks
 from .frxxData import _FILL_VALUES, _apply_mask, frxxData
 
 _IQ_DIMS = ("pol", "range", "time", "iqdim")
+_WAVEFORM_VARS = frozenset({
+	"waveform_iq", "waveform_sample_count", "waveform_name", "pulse_waveform_index",
+	"anchor_waveform_index", "anchor_name", "anchor_origin", "anchor_length",
+	"anchor_input_origin", "anchor_output_origin", "anchor_max_data_length",
+	"anchor_subcarrier_frequency", "anchor_sensitivity_gain", "anchor_filter_gain",
+	"anchor_full_scale", "anchor_lower_bound_frequency", "anchor_upper_bound_frequency",
+})
+
+
+def _align_waveform_catalogs(left, right):
+	"""Give both IQ inputs a common catalog and preserve their pulse assignments."""
+	index_name = "pulse_waveform_index"
+	catalogs = [
+		ds[[name for name, var in ds.data_vars.items() if {"waveform", "anchor"}.intersection(var.dims)]]
+		for ds in (left, right)
+	]
+	if catalogs[0].equals(catalogs[1]):
+		return left, right
+
+	waves, anchors, inputs = [], [], []
+	offset = 0
+	for ds, catalog in zip((left, right), catalogs):
+		index = ds[index_name]
+		inputs.append(ds.drop_dims(["waveform", "waveform_sample", "anchor"]).assign(
+			{index_name: xr.where(index >= 0, index + offset, index)}
+		))
+		waves.append(catalog[[name for name in catalog if "waveform" in catalog[name].dims]])
+		anchor = catalog[[name for name in catalog if "anchor" in catalog[name].dims]]
+		anchors.append(anchor.assign(anchor_waveform_index=anchor["anchor_waveform_index"] + offset))
+		offset += catalog.sizes["waveform"]
+
+	depth = max(wave.sizes["waveform_sample"] for wave in waves)
+	waves = [wave.pad(waveform_sample=(0, depth - wave.sizes["waveform_sample"])) for wave in waves]
+	catalog = xr.merge([xr.concat(waves, dim="waveform"), xr.concat(anchors, dim="anchor")])
+	return tuple(ds.assign(catalog.data_vars) for ds in inputs)
 
 
 def readIQFragments(fragments, *, dtype: str):
@@ -70,6 +105,7 @@ class IQ(frxxData):
 		self.requiredBools["iqdim"] = False
 		self.requiredBools["calibration"] = False
 		self.requiredBools["source_file"] = False
+		self.optionalBools["waveform_catalog"] = False
 
 		if ds is None:
 			#create new
@@ -230,10 +266,25 @@ class IQ(frxxData):
 			return False
 		if not (self.ds.attrs["frxx_data_type"] == 'IQ'):
 			return False
+		present = _WAVEFORM_VARS.intersection(self.ds.variables)
+		self.optionalBools["waveform_catalog"] = present == _WAVEFORM_VARS
+		if present and not self.optionalBools["waveform_catalog"]:
+			missing = ", ".join(sorted(_WAVEFORM_VARS - present))
+			raise ValueError(f"Incomplete IQ waveform metadata. Missing variables: {missing}")
 		return True
 	
 	def _concat_data(self, other: "IQ") -> xr.Dataset:
 		datasets = (self.ds, other.ds)
+		has_waveform = [iq.optionalBools["waveform_catalog"] for iq in (self, other)]
+		if all(has_waveform):
+			datasets = _align_waveform_catalogs(*datasets)
+		elif any(has_waveform):
+			index = has_waveform.index(True)
+			known, unknown = datasets[index], datasets[1 - index]
+			unknown = unknown.assign({
+				name: known[name] for name in _WAVEFORM_VARS if name != "pulse_waveform_index"
+			}).assign(pulse_waveform_index=("time", np.full(unknown.sizes["time"], -1, dtype=np.int32)))
+			datasets = (known, unknown) if index == 0 else (unknown, known)
 		fields = [ds["mask"] for ds in datasets if "mask" in ds]
 		if not fields:
 			return cfUtils.cfConcat(*datasets)
@@ -310,6 +361,7 @@ class IQ(frxxData):
 	def __iadd__(self, other: "IQ") -> "IQ":
 		merged = self.concat(other)
 		self.ds, self.dataVars = merged.ds, merged.dataVars
+		self.optionalBools["waveform_catalog"] = merged.optionalBools["waveform_catalog"]
 		return self
 	
 	def breakAt(self, index: int, newVol: bool = False) -> Tuple["IQ", "IQ"]:

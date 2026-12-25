@@ -854,6 +854,47 @@ class rkcfile:
     def azArray(self):
         return self.pulses['azimuthDegrees']
     
+def _waveform_variables(recording):
+    """Encode the recorded waveform catalog and each pulse's waveform index."""
+    waveform = recording.header["waveform"]
+    if not isinstance(waveform, dict) or not waveform["count"]:
+        return {}
+    tones = waveform["tones"]
+    if isinstance(tones, dict):
+        tones = [tones]
+    samples = np.stack([tone["samples"] for tone in tones])
+    anchors = waveform["filters"]
+    if isinstance(anchors, dict):
+        anchors = [anchors]
+    count = len(tones)
+    return {
+        "waveform_iq": (("waveform", "waveform_sample", "iqdim"),
+                        np.stack((samples.real, samples.imag), axis=-1)),
+        "waveform_sample_count": ("waveform", np.full(count, samples.shape[1], dtype=np.int32)),
+        "waveform_name": ("waveform", [waveform["name"]] * count),
+        "pulse_waveform_index": ("time", (recording.pulses["i"] % count).astype(np.int32)),
+        "anchor_waveform_index": ("anchor", np.repeat(np.arange(count, dtype=np.int32),
+                                                       waveform["filterCounts"])),
+        **{
+            f"anchor_{name}": ("anchor", np.asarray([anchor[key] for anchor in anchors], dtype=dtype))
+            for name, key, dtype in (
+                ("name", "name", np.uint32),
+                ("origin", "origin", np.uint32),
+                ("length", "length", np.uint32),
+                ("input_origin", "inputOrigin", np.uint32),
+                ("output_origin", "outputOrigin", np.uint32),
+                ("max_data_length", "maxDataLength", np.uint32),
+                ("subcarrier_frequency", "subCarrierFrequency", np.float32),
+                ("sensitivity_gain", "sensitivityGain", np.float32),
+                ("filter_gain", "filterGain", np.float32),
+                ("full_scale", "fullScale", np.float32),
+                ("lower_bound_frequency", "lowerBoundFrequency", np.float32),
+                ("upper_bound_frequency", "upperBoundFrequency", np.float32),
+            )
+        },
+    }
+
+
 def readIQ(
     path: str | Path, copy = False,
     tzStr: str = 'US/Central', instrName: str = "RaXPol", 
@@ -951,6 +992,8 @@ def readIQ(
             "_FillValue": _FILL_VALUES["float32"]
         }
     )
+
+    ret.ds = ret.ds.assign(_waveform_variables(rkc))
 
     if not ret.validateSelf():
         raise RuntimeError("Structure wasn't able to validate. Check bools.")

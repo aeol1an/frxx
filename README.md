@@ -38,8 +38,7 @@ reach the block reader through `--reader_kwargs` as a JSON object.
 
 The platform-specific frxx config directory contains `frxx.json`. Set
 `FRXX_CONFIG` to use a different file. The config stores `python_paths` as a
-list of path JSON objects, optional `imports` as a list of dotted module names,
-`processors` as lists of dotted function names by output format, and
-`decoders` as a mapping from CLI names to dotted module names. Importing
-`frxx` appends configured paths before running the optional explicit imports.
-Recipes resolve their own dotted callables through Python imports.
+list of path JSON objects, `processors` as lists of dotted function names by
+output format, and `decoders` as a mapping from CLI names to dotted module
+names. Importing `frxx` appends the configured paths. CLI commands and recipes
+resolve their dotted callables on demand.

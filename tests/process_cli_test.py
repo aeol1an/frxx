@@ -1,9 +1,16 @@
 import numpy as np
 import pytest
 
+from frxx import _registry
 from frxx.cli import main
+from frxx.config import ConfigManager
 from frxx.core import IQ
 from frxx.io import frxxDataFromFile
+
+
+@pytest.fixture(autouse=True)
+def isolate_processor_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(_registry, "USER_CONFIG", ConfigManager(tmp_path / "frxx.json"))
 
 
 def _write_iq(directory):
@@ -65,6 +72,38 @@ def test_process_validation(args, message, capsys):
         main(["--process", *args])
     assert error.value.code == 2
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("answer", ["y", "n"])
+def test_process_confirms_batch_before_processing(tmp_path, monkeypatch, answer):
+    from frxx.proc import _cli
+
+    source = _write_iq(tmp_path / "source")
+    monkeypatch.chdir(tmp_path)
+    destination = tmp_path / "frxxM"
+    destination.mkdir()
+    jobs = [{"iq": source}, {"iq": source.with_name("second.nc")}]
+    monkeypatch.setattr(_cli, "_jobs", lambda *_: iter(jobs))
+    monkeypatch.setattr(_cli, "_output_path", lambda kind, job, inputs, dest: dest / job["iq"].name)
+    for job in jobs:
+        (destination / job["iq"].name).touch()
+
+    events = []
+
+    def confirm(prompt):
+        events.append("prompt")
+        assert "2 existing output" in prompt
+        return answer
+
+    def process(function, kind, job, inputs, kwargs, output, verbose, overwrite):
+        assert overwrite
+        events.append(output.name)
+
+    monkeypatch.setattr("builtins.input", confirm)
+    monkeypatch.setattr(_cli, "_process_file", process)
+    assert main(["-p", "-o", "moments", "standard.calculateDualPolPPIACF",
+                 "--iqpath", str(source)]) == 0
+    assert events == (["prompt", source.name, "second.nc"] if answer == "y" else ["prompt"])
 
 
 def test_process_moments_and_spectra_pipeline(tmp_path):

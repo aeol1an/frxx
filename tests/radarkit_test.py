@@ -1,8 +1,26 @@
 import struct
 
 import numpy as np
+import pytest
 
-from frxx.io.decoders.rk.readIQ import rkcfile
+from frxx.core import IQ
+from frxx.core.fdIQ import _WAVEFORM_VARS
+from frxx.io.decoders.rk.readIQ import _waveform_variables, rkcfile
+from frxx.io import frxxDataFromFile
+from process_cli_test import _write_iq
+
+
+def test_iq_waveform_metadata_is_optional_but_must_be_complete(tmp_path):
+    iq = frxxDataFromFile(_write_iq(tmp_path / "iq"))
+    assert iq.validateSelf()
+    assert not iq.optionalBools["waveform_catalog"]
+    with iq.ds:
+        partial = iq.ds.assign(waveform_iq=(("waveform", "waveform_sample", "iqdim"),
+                                           np.zeros((1, 4, 2), dtype=np.float32)))
+        with pytest.raises(ValueError, match="Missing variables: .*pulse_waveform_index"):
+            IQ(partial)
+        with pytest.raises(ValueError, match="Missing variables: .*waveform_iq"):
+            IQ(iq.ds.assign(pulse_waveform_index=("time", np.zeros(iq.ds.sizes["time"], dtype=np.int32))))
 
 
 def test_reads_each_waveform_anchor_once(tmp_path):
@@ -46,3 +64,12 @@ def test_reads_each_waveform_anchor_once(tmp_path):
     assert recording.pulses.offset == pulse_offset
     assert recording.pulses["i"].tolist() == [99]
     np.testing.assert_array_equal(recording.pulses["iq"][0], iq)
+    variables = _waveform_variables(recording)
+    samples = variables["waveform_iq"][1]
+    assert samples.shape == (2, 4, 2)
+    np.testing.assert_array_equal(variables["pulse_waveform_index"][1], [1])
+    np.testing.assert_array_equal(variables["anchor_waveform_index"][1], [0, 0, 1])
+    np.testing.assert_array_equal(variables["anchor_origin"][1], [0, 1, 0])
+    np.testing.assert_array_equal(samples[..., 0] + 1j * samples[..., 1],
+                                  np.stack([tone[0] for tone in expected_tones]))
+    assert variables.keys() == _WAVEFORM_VARS

@@ -14,7 +14,7 @@ from .utils.pathUtils import jsonToPath, pathToJson
 
 
 OUTPUT_FORMATS = ("iq", "moments", "spectra")
-CONFIG_SCHEMA = {"python_paths": list, "imports": list, "processors": dict, "decoders": dict}
+CONFIG_SCHEMA = {"python_paths": list, "processors": dict, "decoders": dict}
 
 
 def dotted_name(value):
@@ -35,6 +35,7 @@ class ConfigManager:
             return config
         if not isinstance(values, dict):
             raise ValueError("Expected a JSON object")
+        values.pop("imports", None)  # Legacy configs may still contain eager imports.
         for key, value in values.items():
             if key not in CONFIG_SCHEMA or not isinstance(value, CONFIG_SCHEMA[key]):
                 raise ValueError(f"Invalid frxx config entry {key!r}")
@@ -48,8 +49,6 @@ class ConfigManager:
                 self._decode_path(value)
             except (TypeError, ValueError, KeyError) as error:
                 raise ValueError(f"Invalid path JSON in python_paths: {value!r}") from error
-        if not all(dotted_name(name) for name in config["imports"]):
-            raise ValueError("imports must contain dotted module names")
         for kind, targets in config["processors"].items():
             if (kind not in OUTPUT_FORMATS or not isinstance(targets, list)
                     or not all(dotted_name(target) and "." in target for target in targets)
@@ -70,7 +69,7 @@ class ConfigManager:
             importlib.invalidate_caches()
 
     def initialize(self):
-        """Make configured paths available before importing explicit modules."""
+        """Make configured paths available for on-demand imports."""
         try:
             config = self.read()
         except (OSError, ValueError) as error:
@@ -78,11 +77,6 @@ class ConfigManager:
             return
         for encoded in config["python_paths"]:
             self._append_path(self._decode_path(encoded))
-        for module in config["imports"]:
-            try:
-                importlib.import_module(module)
-            except Exception as error:
-                warnings.warn(f"Could not import {module!r} from {self.path}: {error}", stacklevel=2)
 
     def write(self, config):
         self._validate(config)

@@ -123,7 +123,17 @@ def _jobs(paths, inputs):
         yield job
 
 
-def _process_file(function, kind, paths, inputs, kwargs, dest, verbose):
+def _output_path(kind, paths, inputs, dest):
+    name = next((name for name in paths if inputs[name] == kind), next(iter(paths)))
+    source = frxxDataFromFile(paths[name])
+    try:
+        suffix = _sweep_name(Path(source.constructFilename()), inputs[name])
+    finally:
+        source.ds.close()
+    return dest / f"{_FORMATS[kind][2]}.{suffix}"
+
+
+def _process_file(function, kind, paths, inputs, kwargs, output, verbose, overwrite):
     with ExitStack() as stack, dask.config.set(scheduler="synchronous"):
         data = {}
         for name, path in paths.items():
@@ -143,21 +153,20 @@ def _process_file(function, kind, paths, inputs, kwargs, dest, verbose):
             raise TypeError(f"{function.__name__} did not produce a frxx {kind} object.")
         if all(result is not item for item in data.values()):
             stack.callback(result.ds.close)
-        output = dest / result.constructFilename()
-        if output.exists() or output.is_symlink():
-            raise FileExistsError(f"Output already exists: {output}")
+        if result.constructFilename() != output.name:
+            raise ValueError(f"Processor produced {result.constructFilename()!r}, expected {output.name!r}.")
+        if output.is_symlink() or (output.exists() and not output.is_file()):
+            raise ValueError(f"Refusing to replace a non-regular output: {output}")
         if verbose:
             print(f"Saving {output.resolve()}", flush=True)
-        result.save(output, overwrite=False)
+        result.save(output, overwrite=overwrite)
 
 
 def _algorithm_parser(kind, name, function, alternatives, prog="frxx"):
     dest = Path(_OUTPUT_DIRECTORIES[kind])
     output_type = _FORMATS[kind][0]
     return_type = get_type_hints(function).get("return")
-    if return_type is type(None):
-        dest /= function.__module__.rsplit(".", 1)[-1]
-    elif return_type is not output_type:
+    if return_type not in (type(None), output_type):
         raise TypeError(f"{name} must declare a {output_type.__name__} or None return type.")
     parser = argparse.ArgumentParser(
         prog=f"{prog} --process --out {kind} {name}",
@@ -206,22 +215,38 @@ def run(parent, selection, argv):
             for name in beam:
                 if name in options:
                     parser.error(f"--{name} cannot be used with {_FORMATS[inputs[dataset]][1]}.")
-    dest = options.pop("dest").expanduser()
+    dest = options.pop("dest").expanduser().resolve()
     verbose = options.pop("verbose")
     paths = {name: options.pop(name) for name in inputs}
     paths = {name: path for name, path in paths.items() if path is not None}
     kwargs = {name: tuple(value) if isinstance(value, list) else value for name, value in options.items()}
     try:
-        jobs = list(_jobs(paths, inputs))
+        jobs = {}
+        for job in _jobs(paths, inputs):
+            output = _output_path(kind, job, inputs, dest)
+            if output in jobs:
+                raise ValueError(f"Multiple inputs would write {output}.")
+            if output.is_symlink() or (output.exists() and not output.is_file()):
+                raise ValueError(f"Refusing to replace a non-regular output: {output}")
+            jobs[output] = job
+        existing = {output for output in jobs if output.is_file()}
+        if existing:
+            try:
+                answer = input(f"Overwrite {len(existing)} existing output file(s) in {dest}? [y/N] ")
+            except EOFError:
+                answer = ""
+            if answer.strip().casefold() != "y":
+                print("Cancelled. No files changed.")
+                return 0
         dest.mkdir(parents=True, exist_ok=True)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RuntimeError, AttributeError) as error:
         print(error, file=sys.stderr)
         return 1
 
     failed = False
-    for job in jobs:
+    for output, job in jobs.items():
         try:
-            _process_file(function, kind, job, inputs, kwargs, dest, verbose)
+            _process_file(function, kind, job, inputs, kwargs, output, verbose, output in existing)
         except (OSError, ValueError, TypeError, RuntimeError, KeyError, IndexError, AttributeError) as error:
             source = ", ".join(str(path) for path in job.values())
             print(f"{source}: {error}", file=sys.stderr)
