@@ -1,0 +1,163 @@
+name: Build wheels
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # Build CPython 3.10-3.13 stable wheels only (skip PyPy and free-threaded builds).
+  CIBW_BUILD: cp310-* cp311-* cp312-* cp313-*
+  CIBW_SKIP: "*-musllinux*"
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: manylinux-x86_64
+            os: ubuntu-24.04
+            arch: x86_64
+          - name: manylinux-aarch64
+            os: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build wheels
+        uses: pypa/cibuildwheel@v3.4
+        env:
+          CIBW_ARCHS_LINUX: ${{ matrix.arch }}
+          CIBW_TEST_COMMAND: frxx --help
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: frxx-${{ matrix.name }}
+          path: wheelhouse/*.whl
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Build source distribution
+        if: ${{ matrix.arch == 'x86_64' }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/sdist-venv"
+          "$RUNNER_TEMP/sdist-venv/bin/pip" install --quiet build
+          "$RUNNER_TEMP/sdist-venv/bin/python" -m build --sdist --outdir dist-sdist
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ matrix.arch == 'x86_64' }}
+        with:
+          name: frxx-sdist
+          path: dist-sdist/*.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
+  windows:
+    name: Windows (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: win-amd64
+            os: windows-2022
+            arch: AMD64
+          - name: win-arm64
+            os: windows-11-arm
+            arch: ARM64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Note on Windows ARM64 testing:
+      # cibuildwheel installs all runtime dependencies before running CIBW_TEST_COMMAND.
+      # Third-party scientific packages (such as netCDF4 or older numpy/matplotlib
+      # releases) may not publish prebuilt win_arm64 wheels on PyPI for every Python
+      # version. We skip cibuildwheel's dependency-installing test on win_arm64 and
+      # run a --no-deps C++ extension import smoke test directly below instead.
+      - name: Build wheels
+        uses: pypa/cibuildwheel@v3.4
+        env:
+          CIBW_ARCHS_WINDOWS: ${{ matrix.arch }}
+          CIBW_TEST_COMMAND: ${{ matrix.arch == 'AMD64' && 'frxx --help' || '' }}
+          CIBW_TEST_SKIP: ${{ matrix.arch == 'ARM64' && '*' || '' }}
+
+      - name: Smoke test Windows ARM64 C++ extensions (--no-deps)
+        if: ${{ matrix.arch == 'ARM64' }}
+        shell: pwsh
+        run: |
+          $tag = python -c "import sys; print(f'cp{sys.version_info.major}{sys.version_info.minor}')"
+          $wheel = Get-ChildItem -Path wheelhouse -Filter "frxx-*-$tag-*-win_arm64.whl" | Select-Object -First 1
+          if (-not $wheel) {
+            throw "No win_arm64 wheel found matching $tag in wheelhouse/"
+          }
+          python -m venv "$env:RUNNER_TEMP\smoke-venv"
+          & "$env:RUNNER_TEMP\smoke-venv\Scripts\pip.exe" install --no-deps $wheel.FullName
+          & "$env:RUNNER_TEMP\smoke-venv\Scripts\python.exe" -c @"
+          import importlib.util, pathlib, sys
+          site = pathlib.Path(sys.prefix) / 'Lib' / 'site-packages' / 'frxx' / 'proc' / 'algs'
+          for mod in ('_ACF', '_bootstrapDPSD', '_res', '_fuzzyDCA'):
+              pyd = next(site.glob(f'{mod}*.pyd'))
+              spec = importlib.util.spec_from_file_location(mod, pyd)
+              module = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(module)
+              print(f'Loaded {pyd.name}')
+          "@
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: frxx-${{ matrix.name }}
+          path: wheelhouse/*.whl
+          retention-days: 3
+          if-no-files-found: error
+
+  macos:
+    name: macOS (arm64 + x86_64)
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build Apple Silicon (arm64) wheels
+        uses: pypa/cibuildwheel@v3.4
+        with:
+          output-dir: wheelhouse-arm64
+        env:
+          CIBW_ARCHS_MACOS: arm64
+          CIBW_TEST_COMMAND: frxx --help
+
+      - name: Build Intel (x86_64) wheels via cross-compilation
+        uses: pypa/cibuildwheel@v3.4
+        with:
+          output-dir: wheelhouse-x86_64
+        env:
+          CIBW_ARCHS_MACOS: x86_64
+          CIBW_TEST_COMMAND: frxx --help
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: frxx-macos-arm64
+          path: wheelhouse-arm64/*.whl
+          retention-days: 3
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: frxx-macos-x86_64
+          path: wheelhouse-x86_64/*.whl
+          retention-days: 3
+          if-no-files-found: error
