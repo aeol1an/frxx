@@ -1,4 +1,6 @@
 from matplotlib.figure import Figure
+from matplotlib import rcParams
+from matplotlib.collections import QuadMesh
 import numpy as np
 
 from typing import Union, Tuple, cast
@@ -86,11 +88,20 @@ def plotPPI(
 	dy = aspectRatio * dx
 	ylim = (yCenter - 0.5*dy, yCenter + 0.5*dy)
 	
-	plot = ax.pcolormesh(
-		xx_plot, yy_plot, data, shading="flat",
-		cmap=cmap, vmin=vmin, vmax=vmax,
-		zorder = 0
+	plot = QuadMesh(
+		np.stack((xx_plot, yy_plot), axis=-1),
+		array=data,
+		shading="flat",
+		cmap=cmap,
+		edgecolors="none",
+		antialiased=False,
+		snap=rcParams["pcolormesh.snap"],
+		zorder=0,
 	)
+	plot.set_clim(vmin, vmax)
+	plot.autoscale_None()
+	# The PPI limits below are explicit, so skip the mesh extent scan.
+	ax.add_collection(plot, autolim=False)
 	ax.set_xlim(xlim)
 	ax.set_ylim(ylim)
 	ax.axis('off')
