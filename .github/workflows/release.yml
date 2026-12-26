@@ -135,3 +135,34 @@ jobs:
 
           gh release create "$TAG" "${wheels[@]}" "${sdists[@]}" \
             --verify-tag --title "Release $TAG" "${options[@]}"
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: frxx-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify all release assets are present
+        run: |
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          if (( ${#wheels[@]} != 24 || ${#sdists[@]} != 1 )); then
+            echo "Expected 24 wheels and 1 sdist, found ${#wheels[@]} wheels and ${#sdists[@]} sdists."
+            find dist -type f -print
+            exit 1
+          fi
+
+      # Uses PYPI_API_TOKEN repo secret if set; otherwise falls back to PyPI Trusted Publishing (OIDC).
+      - name: Upload to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          password: ${{ secrets.PYPI_API_TOKEN }}
