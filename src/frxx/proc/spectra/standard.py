@@ -1,13 +1,12 @@
 from ...core import IQ, moments, spectra
 from ...core.frxxData import _FILL_VALUES
-from ...masks import SNRH_THRESHOLD, SNRV_THRESHOLD, flag_where
+from ...masks import DATA_BITS, SNRH_THRESHOLD, SNRV_THRESHOLD, flag_where, hidden
 
 from ...utils import findPulseBoundaries
 from ...utils import stringUtils as su
 from .. import algs
 
 from typing import Tuple, cast
-from numpy.typing import NDArray
 
 import numpy as np
 
@@ -31,8 +30,29 @@ def _processRay(
 	swathPulses, nBootstraps, 
 	K, KOffset, avgStrat, NFT,
 	noisehDB, noisevDB,
-	SNRHThreshold, SNRVThreshold
+	SNRHThreshold, SNRVThreshold,
+	iq_mask=None,
+	moment_mask=None,
+	includeMaskedIQ=False,
 ):
+	nr = iqh.shape[0]
+	gate_flags = np.zeros(nr, dtype=np.uint64)
+	if iq_mask is not None:
+		gate_flags = algs.res._subsetMask(
+			iq_mask, az, naz, azIncreasing, pulseBoundaries, iranges,
+			swathPulses, K, KOffset, avgStrat,
+		)
+	keep = np.ones(nr, dtype=bool) if includeMaskedIQ else ~hidden(gate_flags, DATA_BITS)
+	if moment_mask is not None:
+		moment_flags = moment_mask & np.uint64(DATA_BITS)
+		keep &= moment_flags == 0
+		gate_flags |= moment_flags
+
+	shape = (nr, NFT)
+	if not keep.any():
+		products = tuple(np.full(shape, np.nan, dtype=np.float32) for _ in range(4))
+		return (*products, np.broadcast_to(gate_flags[:, None], shape).copy())
+
 	iqhs, _, _ = algs.res.subsetIQcpp(
 		iqh, az, naz, azIncreasing, 
 		pulseBoundaries, iranges, swathPulses, 
@@ -44,12 +64,29 @@ def _processRay(
 		K, KOffset, avgStrat, False
 	)
 
-	h, v, d, r = algs.bootstrapDPSD.processRay_S(iqhs, iqvs, window, nBootstraps, K, NFT)
+	all_gates = keep.all()
+	if not all_gates:
+		# Keep the K looks for each gate together when packing the FFT input.
+		pulse_count = iqhs.shape[1]
+		iqhs = iqhs.reshape(nr, K, pulse_count)[keep].reshape(-1, pulse_count)
+		iqvs = iqvs.reshape(nr, K, pulse_count)[keep].reshape(-1, pulse_count)
 
-	m = (flag_where(~((h - noisehDB) > SNRHThreshold), SNRH_THRESHOLD)
-		 | flag_where(~((v - noisevDB) > SNRVThreshold), SNRV_THRESHOLD))
-	return (np.ascontiguousarray(h), np.ascontiguousarray(v),
-			np.ascontiguousarray(d), np.ascontiguousarray(r), np.ascontiguousarray(m))
+	products = algs.bootstrapDPSD.processRay_S(iqhs, iqvs, window, nBootstraps, K, NFT)
+	h, v, _, _ = products
+	snr_flags = (flag_where(~((h - noisehDB) > SNRHThreshold), SNRH_THRESHOLD)
+				 | flag_where(~((v - noisevDB) > SNRVThreshold), SNRV_THRESHOLD))
+	if all_gates:
+		snr_flags |= gate_flags[:, None]
+		return (*map(np.ascontiguousarray, products), np.ascontiguousarray(snr_flags))
+
+	mask = np.broadcast_to(gate_flags[:, None], shape).copy()
+	mask[keep] |= snr_flags
+	full_products = []
+	for product in products:
+		full = np.full(shape, np.nan, dtype=np.float32)
+		full[keep] = product
+		full_products.append(full)
+	return (*full_products, mask)
 
 def processRays(
 	iqh, iqv,
@@ -61,7 +98,8 @@ def processRays(
 	avgStrat=1,
 	NFT=-1,
 	noisehDB = -np.inf, noisevDB = -np.inf,
-	SNRHThreshold = -np.inf, SNRVThreshold = -np.inf
+	SNRHThreshold = -np.inf, SNRVThreshold = -np.inf,
+	*, iq_mask=None, moment_mask=None, includeMaskedIQ=False,
 ):
 	naz = len(pulseBoundaries)
 	nr = iqh.shape[0]
@@ -87,8 +125,9 @@ def processRays(
 		d.delayed(_processRay_precompute)( #type: ignore
 			iqh, iqv, pulseBoundaries, azIncreasing,
 			az, naz, iranges, window,
-			swathPulses, nBootstraps, K, KOffset, avgStrat, NFT,
-			noisehDB, noisevDB, SNRHThreshold, SNRVThreshold
+			swathPulses, nBootstraps, K, KOffset, avgStrat, nf[az],
+			noisehDB, noisevDB, SNRHThreshold, SNRVThreshold,
+			iq_mask, moment_mask[az] if moment_mask is not None else None, includeMaskedIQ,
 		)
 		for az in range(naz)
 	]
@@ -118,7 +157,8 @@ def calculatePPIDPSD(
 	swathPulses: int | None = None, NFT: int | None = None, window: str = "blackman",
 	K: int = 1, KOffset: str | None = None, avgStrat: str | None = None,
 	delayed = True,
-	*, iq_iq: str = "iq",
+	*, includeMaskedMoments: bool = False, includeMaskedIQ: bool = False,
+	iq_iq: str = "iq",
 	out_PSDH: str = "PSDH", out_PSDV: str = "PSDV",
 	out_sZDR: str = "sZDR", out_sRHOHV: str = "sRHOHV",
 ) -> spectra:
@@ -126,6 +166,10 @@ def calculatePPIDPSD(
 
 	Use pulse grouping from moments, or set the azimuth spacing and beam
 	overlap directly. Without moments, these default to 1 and 0 degrees.
+
+	By default, skip range gates flagged in the matching moments or in any
+	contributing IQ sample. Skipped rows are NaN and retain their flags.
+	Set includeMaskedMoments or includeMaskedIQ to bypass that input's check.
 	"""
 	if m is None:
 		if azSpacingDeg is None:
@@ -179,9 +223,13 @@ def calculatePPIDPSD(
 		elif KOffset not in ["high", "Low"]:
 			raise ValueError("KOffset can only be 'high' or 'low'.")
 	
-	iqh, iqv = iq.getIQ(iq_iq, pol=0), iq.getIQ(iq_iq, pol=1)
-
+	moment_mask = None
 	if m is not None:
+		if not includeMaskedMoments and "mask" in m.ds:
+			if not np.array_equal(m.rm, iq.rm):
+				raise ValueError("The moments and IQ range coordinates must match to apply the moment mask. "
+								 "Use includeMaskedMoments=True to skip the moment mask check.")
+			moment_mask = m.mask
 		time = m.time
 		az = m.az
 		el = m.el
@@ -205,12 +253,17 @@ def calculatePPIDPSD(
 	bs = cast(Tuple[float, float], bs)
 	azIncreasing = np.mean(np.sign(np.diff(az))) > 0
 	k, a = algs.res._subsetIQStrToInt(KOffset, avgStrat)
+	iqh, iqv = iq.getIQ(iq_iq, pol=0), iq.getIQ(iq_iq, pol=1)
+	iq_mask = iq.mask
+	if iq_mask is not None and iq_mask.ndim == 3:
+		iq_mask = iq_mask[0] | iq_mask[1]
 	PSDH, PSDV, sZDR, sRHOHV, mask = processRays(
 		iqh, iqv, pulseBoundaries, azIncreasing, w, swathPulses,
 		nBootstraps,
 		K, k,
 		a, NFT,
-		iq.N0H, iq.N0V, SNRHThreshold=SNRthresholddB[0], SNRVThreshold=SNRthresholddB[1]
+		iq.N0H, iq.N0V, SNRHThreshold=SNRthresholddB[0], SNRVThreshold=SNRthresholddB[1],
+		iq_mask=iq_mask, moment_mask=moment_mask, includeMaskedIQ=includeMaskedIQ,
 	)
 
 	s = spectra()
@@ -240,7 +293,7 @@ def calculatePPIDPSD(
 		NFT if NFT > 0 else None, None, nBootstraps)
 	s.setPulseBoundaries(pulseBoundaries)
 
-	s.setMask(mask, "Flag channels that do not pass their SNR threshold.")
+	s.setMask(mask, "Flags from contributing IQ samples, skipped moment gates, and spectral SNR thresholds.")
 
 	encoding = {
 		"dtype": "int16",

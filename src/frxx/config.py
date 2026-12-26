@@ -10,11 +10,12 @@ import warnings
 
 from platformdirs import user_config_dir
 
+from . import masks
 from .utils.pathUtils import jsonToPath, pathToJson
 
 
 OUTPUT_FORMATS = ("iq", "moments", "spectra")
-CONFIG_SCHEMA = {"python_paths": list, "processors": dict, "decoders": dict}
+CONFIG_SCHEMA = {"python_paths": list, "processors": dict, "decoders": dict, "masks": list}
 
 
 def dotted_name(value):
@@ -28,6 +29,7 @@ class ConfigManager:
 
     def read(self):
         config = {key: kind() for key, kind in CONFIG_SCHEMA.items()}
+        config["masks"] = [None] * masks.USER_MASK_COUNT
         try:
             with self.path.open(encoding="utf-8") as stream:
                 values = json.load(stream)
@@ -44,6 +46,7 @@ class ConfigManager:
         return config
 
     def _validate(self, config):
+        masks.user_flags(config["masks"])
         for value in config["python_paths"]:
             try:
                 self._decode_path(value)
@@ -77,6 +80,7 @@ class ConfigManager:
             return
         for encoded in config["python_paths"]:
             self._append_path(self._decode_path(encoded))
+        masks.configure(config["masks"])
 
     def write(self, config):
         self._validate(config)
@@ -102,6 +106,19 @@ class ConfigManager:
             self.write(config)
         self._append_path(path)
         return path
+
+    def add_mask(self, index, name):
+        if not 0 <= index < masks.USER_MASK_COUNT:
+            raise ValueError(f"Mask slot must be between 0 and {masks.USER_MASK_COUNT - 1}.")
+        config = self.read()
+        names = config["masks"]
+        if names[index] not in (None, name):
+            raise ValueError(f"Mask slot {index} is already assigned to {names[index]}.")
+        names[index] = name
+        self.write(config)
+        if self is USER_CONFIG:
+            masks.configure(names)
+        return masks.user_flags(names)[name]
 
 
 USER_CONFIG = ConfigManager()

@@ -234,7 +234,7 @@ class IQ(frxxData):
 		if mask.shape != tuple(self.ds.sizes[dim] for dim in dims):
 			raise ValueError("IQ mask must have shape (range, time) or (pol, range, time).")
 		self.ds["mask"] = self._constructDataArray(
-			data=masks.as_flags(mask, masks.IQ_INVALID),
+			data=masks.as_flags(mask),
 			dims=list(dims),
 			attrs=masks.mask_attrs(comment),
 			encoding=masks.MASK_ENCODING.copy(),
@@ -453,13 +453,13 @@ class IQ(frxxData):
 		return None
 
 	def getIQ(self, name: str = "iq", *, pol: int | None = None, masked: bool = False,
-			pulses: slice | None = None, mask_bits: int = masks.FRXX_BITS):
+			pulses: slice | None = None, mask_bits: int = masks.DATA_BITS):
 		"""Read complex samples from a named field. Pulse slices retain their axes."""
 		return self._getIQ(self.ds, name, pol=pol, masked=masked, pulses=pulses, mask_bits=mask_bits)
 
 	@staticmethod
 	def _getIQ(ds: xr.Dataset, name: str, *, pol: int | None, masked: bool, pulses: slice | None,
-			   mask_bits: int = masks.FRXX_BITS):
+			   mask_bits: int = masks.DATA_BITS):
 		if name not in ds.data_vars or ds[name].dims != _IQ_DIMS:
 			raise ValueError(f"IQ field {name!r} is missing or does not have dimensions {_IQ_DIMS}.")
 		data = ds[name]
@@ -484,7 +484,7 @@ class IQ(frxxData):
 				field = field.isel(time=pulses)
 			if pol is not None:
 				field = field.isel(pol=pol, missing_dims="ignore")
-			result = _apply_mask(result, masks.read_flags(field, masks.IQ_INVALID), mask_bits)
+			result = _apply_mask(result, field.data, mask_bits)
 		return result if pulses is not None else result.squeeze()
 
 	@property

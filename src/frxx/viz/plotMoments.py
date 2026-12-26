@@ -33,12 +33,22 @@ def plotPPI(
 	yCenter: Number | None = None,
 	cmap: Union[str, Colormap] = 'Carbone42',
 	clims: Tuple[Number, Number, int] | None = None,
-	backend: bool = True
+	backend: bool = True,
+	*,
+	geometry: tuple[npt.NDArray, npt.NDArray, npt.NDArray] | None = None,
 ):
+	"""Plot a PPI, optionally reusing its returned (xx, yy, corners)."""
 	import cmweather
 	stop = trimSurveillance(np.asarray(azimuths, dtype=np.float32))
 	data = data[:stop]
 	azimuths = azimuths[:stop]
+	shape = data.shape[:2]
+	if geometry is not None:
+		xx, yy, corners = geometry
+		if np.shape(xx) != shape or np.shape(yy) != shape:
+			raise ValueError(f"PPI geometry xx and yy must both match the plotted data shape {shape}.")
+		if np.shape(corners) != (shape[0] + 1, shape[1] + 1, 2):
+			raise ValueError(f"PPI corners do not match the plotted data shape {shape}.")
 	if not (clims is None):
 		vmin, vmax, ticknum = clims
 		ticks = np.linspace(vmin, vmax, ticknum)
@@ -65,18 +75,20 @@ def plotPPI(
 	ax = fig.add_axes((0, 0, 1, 1))
 	
 	from pyart.core.transforms import antenna_vectors_to_cartesian
-	xx_plot, yy_plot, _ = antenna_vectors_to_cartesian(
-		ranges=rangesKM,
-		azimuths=azimuths,
-		elevations=[elevation],
-		edges=True
-	)
-	xx, yy, _ = antenna_vectors_to_cartesian(
-		ranges=rangesKM,
-		azimuths=azimuths,
-		elevations=[elevation],
-		edges=False
-	)
+	if geometry is None:
+		xx_plot, yy_plot, _ = antenna_vectors_to_cartesian(
+			ranges=rangesKM,
+			azimuths=azimuths,
+			elevations=[elevation],
+			edges=True,
+		)
+		corners = np.stack((xx_plot, yy_plot), axis=-1)
+		xx, yy, _ = antenna_vectors_to_cartesian(
+			ranges=rangesKM,
+			azimuths=azimuths,
+			elevations=[elevation],
+			edges=False,
+		)
 
 	if (xlim is None) != (yCenter is None):
 		raise ValueError("xlim and yCenter should be set together.")
@@ -89,7 +101,7 @@ def plotPPI(
 	ylim = (yCenter - 0.5*dy, yCenter + 0.5*dy)
 	
 	plot = QuadMesh(
-		np.stack((xx_plot, yy_plot), axis=-1),
+		corners,
 		array=data,
 		shading="flat",
 		cmap=cmap,
@@ -155,7 +167,8 @@ def plotPPI(
 
 	ax.set_aspect('equal')
 	
-	return fig, ax, plot, cb, (xx,yy)
+	# Geometry: gate centers and packed corners.
+	return fig, ax, plot, cb, (xx, yy, corners)
 
 def updatePPIAxesText(fig, ax, plot, cb, width, height):
 	scaleRate = 0.5

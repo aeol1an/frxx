@@ -13,8 +13,8 @@ def make_spectra():
     sweep = spectra()
     sweep.ds = sweep.ds.assign_coords(time=np.arange(2), range=np.arange(3))
     sweep.setMask(
-        [np.ones((3, 3), dtype=bool), np.zeros((3, 2), dtype=bool)],
-        "Test validity mask.",
+        [np.zeros((3, 3), dtype=np.uint64), np.full((3, 2), masks.SNRH_THRESHOLD, dtype=np.uint64)],
+        "Test exclusion flags.",
     )
     sweep.requiredBools = dict.fromkeys(sweep.requiredBools, True)
     return sweep
@@ -137,7 +137,8 @@ class OnDemandMaskTest(TestCase):
         data = da.ones((3, 2), dtype=np.float32, chunks=(1, 2))
         valid = da.from_array(np.array([[True, False], [True, True], [False, True]]), chunks=(2, 2))
         sweep.ds["VEL"] = (("time", "range"), data)
-        sweep.setMask(valid, "Test validity.")
+        flags = masks.flag_where(~valid, masks.SNRH_THRESHOLD)
+        sweep.setMask(flags, "Test exclusion flags.")
 
         masked = sweep.m_VEL
         self.assertIsInstance(masked, da.Array)
@@ -145,7 +146,7 @@ class OnDemandMaskTest(TestCase):
         self.assertIs(sweep.ds["VEL"].data, data)
         self.assertIsInstance(sweep.mask, da.Array)
         self.assertEqual(sweep.mask.dtype, np.dtype("uint64"))
-        np.testing.assert_array_equal(sweep.mask.compute(), masks.flag_where(~valid.compute(), masks.LEGACY_INVALID))
+        np.testing.assert_array_equal(sweep.mask.compute(), flags.compute())
 
     def test_iq_mask_is_optional_and_applied_lazily(self):
         iq = IQ()
@@ -160,12 +161,13 @@ class OnDemandMaskTest(TestCase):
         valid = np.ones((2, 2, 3), dtype=bool)
         valid[0, 0, 1] = False
         valid[1, 1, 2] = False
-        iq.setMask(valid)
+        flags = masks.flag_where(~valid, masks.IQ_INVALID)
+        iq.setMask(flags)
         expected = np.where(valid, samples.view(np.complex64).squeeze(axis=-1), np.nan)
         for masked, result in ((iq.m_iq, expected), (iq.m_iqh, expected[0]), (iq.m_iqv, expected[1])):
             self.assertIsInstance(masked, da.Array)
             np.testing.assert_array_equal(masked.compute(), result)
         self.assertIs(iq.ds["iq"].data, chunked)
 
-        iq.setMask(valid[0])
+        iq.setMask(flags[0])
         np.testing.assert_array_equal(iq.m_iqv.compute(), np.where(valid[0], iq.iqv, np.nan))

@@ -1,7 +1,8 @@
+import dask
 import numpy as np
 import pytest
 
-from frxx import _registry
+from frxx import _registry, masks
 from frxx.cli import main
 from frxx.config import ConfigManager
 from frxx.core import IQ
@@ -43,9 +44,113 @@ def _write_iq(directory):
     return path
 
 
+def test_standard_processors_propagate_input_flags(tmp_path):
+    from frxx.proc.moments.standard import calculateDualPolPPIACF
+    from frxx.proc.spectra.standard import calculatePPIDPSD
+
+    iq = frxxDataFromFile(_write_iq(tmp_path / "input"))
+    with iq.ds:
+        user_flag = 1 << 63
+        flags = np.zeros((2, iq.ds.sizes["range"], iq.ds.sizes["time"]), dtype=np.uint64)
+        flags[0, 2] = user_flag
+        flags[1, 2] = masks.IQ_INVALID
+        iq.setMask(flags)
+        inherited = user_flag | masks.IQ_INVALID
+
+        moments = calculateDualPolPPIACF(iq, gstep=2, iq_iq="iq_compressed")
+        expected = np.zeros(moments.mask.shape, dtype=np.uint64)
+        expected[:, 1] = inherited
+        np.testing.assert_array_equal(moments.mask & np.uint64(inherited), expected)
+
+        spectra = calculatePPIDPSD(
+            iq, K=3, avgStrat="r", nBootstraps=0, iq_iq="iq_compressed",
+        )
+        actual = spectra.mask[0].compute() & np.uint64(inherited)
+        expected = np.zeros_like(actual)
+        expected[1:4] = inherited
+        np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize(("include_moments", "include_iq"), [
+    (False, False), (False, True), (True, False), (True, True),
+])
+def test_spectra_bootstrap_only_receives_enabled_gates(tmp_path, monkeypatch, include_moments, include_iq):
+    from frxx.proc.moments.standard import calculateDualPolPPIACF
+    from frxx.proc.spectra import standard
+
+    iq = frxxDataFromFile(_write_iq(tmp_path / "input"))
+    with iq.ds:
+        moments = calculateDualPolPPIACF(iq, iq_iq="iq_compressed")
+        moment_flags = np.zeros_like(moments.mask)
+        moment_flags[0] = masks.SNRH_THRESHOLD
+        moment_flags[1, 5] = masks.SNRV_THRESHOLD
+        moment_flags[1, -1] = masks.OUTSIDE_BND
+        moments.setMask(moment_flags, "")
+        iq_flags = np.zeros((iq.ds.sizes["range"], iq.ds.sizes["time"]), dtype=np.uint64)
+        user_flag = np.uint64(1 << 63)
+        iq_flags[2, moments.pb[1, 0]] = user_flag
+        iq.setMask(iq_flags)
+
+        calls = []
+        process_ray = standard.algs.bootstrapDPSD.processRay_S
+
+        def track_bootstrap(iqh, iqv, window, nbootstraps, looks, nft):
+            calls.append((iqh.shape[0], nbootstraps))
+            return process_ray(iqh, iqv, window, nbootstraps, looks, nft)
+
+        monkeypatch.setattr(standard.algs.bootstrapDPSD, "processRay_S", track_bootstrap)
+        result = standard.calculatePPIDPSD(
+            iq, moments, iq_iq="iq_compressed", nBootstraps=2, K=3, avgStrat="r",
+            includeMaskedMoments=include_moments, includeMaskedIQ=include_iq,
+        )
+        fields = ("PSDH", "PSDV", "sZDR", "sRHOHV")
+        for ray in (0, 1):
+            skipped = np.zeros(iq_flags.shape[0], dtype=bool)
+            if not include_iq:
+                start, stop = moments.pb[ray]
+                if start <= moments.pb[1, 0] <= stop:
+                    skipped[1:4] = True
+            if not include_moments:
+                skipped |= masks.hidden(moment_flags[ray], masks.DATA_BITS)
+
+            calls.clear()
+            *rows, flags = dask.compute(
+                *(result.getDataField(field)[ray] for field in fields),
+                result.mask[ray],
+                scheduler="synchronous",
+            )
+            kept = np.count_nonzero(~skipped)
+            assert calls == ([(3 * kept, 2)] if kept else [])
+            for product in rows:
+                assert product.shape == (len(skipped), result.vlens[ray])
+                assert np.isnan(product[skipped]).all()
+            if kept:
+                assert np.isfinite(rows[0][~skipped]).all()
+            if ray == 1:
+                assert np.all(flags[1:4] & user_flag)
+                assert not np.any(flags[-1] & np.uint64(masks.OUTSIDE_BND))
+                assert bool(np.all(flags[5] & np.uint64(masks.SNRV_THRESHOLD))) == (not include_moments)
+
+
+def test_spectra_moment_mask_requires_matching_range(tmp_path):
+    from frxx.proc.moments.standard import calculateDualPolPPIACF
+    from frxx.proc.spectra.standard import calculatePPIDPSD
+
+    iq = frxxDataFromFile(_write_iq(tmp_path / "input"))
+    with iq.ds:
+        moments = calculateDualPolPPIACF(iq, gstep=2, iq_iq="iq_compressed")
+        with pytest.raises(ValueError, match="range coordinates must match"):
+            calculatePPIDPSD(iq, moments, iq_iq="iq_compressed")
+        result = calculatePPIDPSD(iq, moments, iq_iq="iq_compressed", includeMaskedMoments=True)
+        np.testing.assert_array_equal(result.rm, iq.rm)
+
+
 @pytest.mark.parametrize(("kind", "function", "options"), [
     ("moments", "standard.calculateDualPolPPIACF", ("--iqpath", "--iq_iq", "--out_DBZ")),
-    ("spectra", "standard.calculatePPIDPSD", ("--iqpath", "--momentpath", "--azSpacingDeg", "--nBootstraps")),
+    ("spectra", "standard.calculatePPIDPSD", (
+        "--iqpath", "--momentpath", "--azSpacingDeg", "--nBootstraps",
+        "--includeMaskedMoments", "--includeMaskedIQ",
+    )),
     ("spectra", "fuzzyDCA.addFields", ("--spectrapath", "--filterStrength", "--out_PSDHF")),
     ("moments", "fuzzyDCA.addFields", ("--momentpath", "--spectrapath", "--out_DCAVDIFF")),
 ])
@@ -68,6 +173,8 @@ def test_process_algorithm_help(kind, function, options, capsys):
       "--filterStrength", "bad"], "invalid float value"),
     (["-o", "spectra", "fuzzyDCA.addFields", "--spectrapath", "spectra",
       "--lazy"], "does not provide a saved recipe"),
+    (["-o", "spectra", "standard.calculatePPIDPSD", "--iqpath", "iq",
+      "--includeMaskedIQ=true"], "ignored explicit argument"),
 ])
 def test_process_validation(args, message, capsys):
     with pytest.raises(SystemExit) as error:
@@ -118,7 +225,7 @@ def test_process_moments_and_spectra_pipeline(tmp_path, capsys):
 
     assert main(["-v", "-p", "-o", "moments", "standard.calculateDualPolPPIACF",
                  "--iqpath", str(iq_path), "--dest", str(moments_dir),
-                 "--iq_iq", "iq_compressed", "--SNRthresholddB", "-10", "-12",
+                 "--iq_iq", "iq_compressed", "--SNRthresholddB", "-inf", "12",
                  "--out_VEL", "MYVEL", "--subtractNoiseEstimate", "false"]) == 0
     assert [line.split()[0] for line in capsys.readouterr().out.splitlines()] == [
         "Opening", "Computing", "Saving",
@@ -126,10 +233,12 @@ def test_process_moments_and_spectra_pipeline(tmp_path, capsys):
     assert main(["-p", "-o", "spectra", "standard.calculatePPIDPSD",
                  "--iqpath", str(iq_path.parent), "--momentpath", str(moments_dir),
                  "--dest", str(spectra_dir), "--nBootstraps", "0",
-                 "--iq_iq", "iq_compressed", "--out_PSDH", "MYPSD"]) == 0
+                 "--iq_iq", "iq_compressed", "--out_PSDH", "MYPSD",
+                 "--includeMaskedMoments", "--includeMaskedIQ"]) == 0
     assert main(["-p", "-o", "spectra", "standard.calculatePPIDPSD",
                  "--iqpath", str(iq_path), "--azSpacingDeg", "1", "--beamOverlapDeg", "0",
-                 "--dest", str(spectra_beam_dir), "--iq_iq", "iq_compressed", "--nBootstraps", "0"]) == 0
+                 "--dest", str(spectra_beam_dir), "--iq_iq", "iq_compressed", "--nBootstraps", "0",
+                 "--SNRthresholddB", "-12.5", "-inf"]) == 0
     assert main(["-p", "-o", "spectra", "fuzzyDCA.addFields",
                  "--spectrapath", str(spectra_dir / "frxxS.*.nc"),
                  "--dest", str(spectra_dca_dir), "--s_PSDH", "MYPSD",
@@ -148,4 +257,5 @@ def test_process_moments_and_spectra_pipeline(tmp_path, capsys):
         assert {"MYVEL", "MYDIFF"} <= set(moment.dataVars)
         np.testing.assert_array_equal(moment.pb, spectrum.pb)
         np.testing.assert_array_equal(moment.pb, beam_spectrum.pb)
-        np.testing.assert_array_equal(moment.ds["SNR_threshold"].values, [-10, -12])
+        np.testing.assert_array_equal(moment.ds["SNR_threshold"].values, [-np.inf, 12])
+        np.testing.assert_array_equal(beam_spectrum.ds["SNR_threshold"].values, [-12.5, -np.inf])

@@ -71,7 +71,7 @@ class _RayBlocks(MaterializedLayer):
 class _SpectralRays(Sequence[SpectralRay]):
 	"""Index rays in the current dataset without retaining their data."""
 
-	def __init__(self, owner: "spectra", name: str, masked: bool = False, mask_bits: int = masks.FRXX_BITS):
+	def __init__(self, owner: "spectra", name: str, masked: bool = False, mask_bits: int = masks.DATA_BITS):
 		self.owner = owner
 		self.name = name
 		self.masked = masked
@@ -280,7 +280,7 @@ class spectra(frxxData):
 		)
 		
 		self.ds["mask"] = self._constructDataArray(
-			data = _concatenate_rays([masks.as_flags(ray, masks.LEGACY_INVALID) for ray in mask]),
+			data = _concatenate_rays([masks.as_flags(ray) for ray in mask]),
 			dims = ["range", "velocity"],
 			encoding = {
 				**masks.MASK_ENCODING,
@@ -484,7 +484,7 @@ class spectra(frxxData):
 		masked = name.startswith("m_")
 		return self.getDataField(name[2:] if masked else name, masked=masked)
 
-	def getDataField(self, name: str, *, masked: bool = False, mask_bits: int = masks.FRXX_BITS) -> Sequence[SpectralRay]:
+	def getDataField(self, name: str, *, masked: bool = False, mask_bits: int = masks.DATA_BITS) -> Sequence[SpectralRay]:
 		"""Return a named spectral field indexed by ray."""
 		if name not in self.dataVars or name not in self.ds:
 			raise AttributeError(f"'{name}' not found in dataset.")

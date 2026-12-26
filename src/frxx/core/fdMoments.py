@@ -104,7 +104,7 @@ class moments(frxxData):
 			raise ValueError("Mask shape doesnn't match data shape.")
 		
 		self.ds["mask"] = self._constructDataArray(
-			data = masks.as_flags(mask, masks.LEGACY_INVALID),
+			data = masks.as_flags(mask),
 			dims = ["time", "range"],
 			encoding = masks.MASK_ENCODING.copy(),
 			attrs = masks.mask_attrs(comment),
@@ -176,7 +176,7 @@ class moments(frxxData):
 		masked = name.startswith("m_")
 		return self.getDataField(name[2:] if masked else name, masked=masked)
 
-	def getDataField(self, name: str, *, masked: bool = False, mask_bits: int = masks.FRXX_BITS):
+	def getDataField(self, name: str, *, masked: bool = False, mask_bits: int = masks.DATA_BITS):
 		"""Return a named moment field, optionally with its validity mask applied."""
 		if name in self.nonDataVars:
 			raise ValueError("Non data variables have their own attribute getters.")

@@ -40,8 +40,21 @@ if TYPE_CHECKING:
 		avgStrat: int = 1,
 		shapeOnly: bool = False,
 	) -> tuple[ComplexArray, int, int]: ...
+
+	def _subsetMask(
+		mask: NDArray[np.uint64],
+		iaz: int,
+		naz: int,
+		azIncreasing: bool,
+		pulseBoundaries: Int64Array,
+		iranges: Int64Array,
+		swathPulses: int,
+		K: int,
+		KOffset: int,
+		avgStrat: int,
+	) -> NDArray[np.uint64]: ...
 else:
-	from ._res import _azSubsetIQ, _rangeSubsetIQ, subsetIQcpp
+	from ._res import _azSubsetIQ, _rangeSubsetIQ, _subsetMask, subsetIQcpp
 
 def averageAlongRange(data: NDArray, gstep: int) -> NDArray:
     if gstep <= 0:

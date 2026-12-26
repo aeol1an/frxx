@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from frxx import _registry, cli
+from frxx import _registry, cli, masks
 from frxx.config import ConfigManager
 from frxx.io import frxxDataFromFile
 from frxx.utils.pathUtils import jsonToPath
@@ -24,6 +24,19 @@ def config(tmp_path, monkeypatch):
     monkeypatch.setattr(_registry, "USER_CONFIG", config)
     monkeypatch.setattr(sys, "path", sys.path.copy())
     return config
+
+
+def test_register_user_mask_slots(config):
+    assert config.read()["masks"] == [None] * 16
+    assert cli.main(["--addmask", "0", "FIRST_USER_FLAG"]) == 0
+    assert cli.main(["--addmask", "15", "LAST_USER_FLAG"]) == 0
+    flags = masks.user_flags(config.read()["masks"])
+    assert flags == {"FIRST_USER_FLAG": 1 << 48, "LAST_USER_FLAG": 1 << 63}
+    for slot, name in (("16", "OUT_OF_RANGE"), ("0", "DIFFERENT"), ("1", "IQ_INVALID")):
+        with pytest.raises(SystemExit) as error:
+            cli.main(["--addmask", slot, name])
+        assert error.value.code == 2
+    assert masks.user_flags(config.read()["masks"]) == flags
 
 
 def test_custom_processor_and_decoder_round_trip(tmp_path, config, capsys):

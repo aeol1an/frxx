@@ -5,6 +5,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,37 @@ i64 normalize_index(i64 index, Eigen::Index size, const char* name) {
     return index;
 }
 
+template <typename Output>
+constexpr bool is_mask = std::is_same_v<
+    typename std::remove_reference_t<Output>::Scalar, std::uint64_t>;
+
+template <typename Output>
+i64 subset_rows(i64 range_count, i64 looks) {
+    if constexpr (is_mask<Output>) {
+        return range_count;
+    }
+    return range_count * looks;
+}
+
+template <typename Output>
+i64 subset_cols(i64 pulses) {
+    if constexpr (is_mask<Output>) {
+        return 1;
+    }
+    return pulses;
+}
+
+template <typename Output, typename Samples>
+void write_look(Output& output, i64 gate, i64 looks, i64 look, const Samples& samples) {
+    if constexpr (is_mask<Output>) {
+        for (Eigen::Index pulse = 0; pulse < samples.size(); ++pulse) {
+            output(gate, 0) |= samples(pulse);
+        }
+    } else {
+        output.row(gate * looks + look) = samples;
+    }
+}
+
 template <typename Input, typename Output>
 void range_subset_impl(
     const Input& iq,
@@ -55,7 +87,8 @@ void range_subset_impl(
         last_pulse >= pulses || pulse_count < 0) {
         throw BoundsError("IQ subset indices are out of bounds");
     }
-    if (result.rows() < K * range_count || result.cols() != pulse_count) {
+    if (result.rows() < subset_rows<Output>(range_count, K) ||
+        result.cols() != subset_cols<Output>(pulse_count)) {
         throw ArgumentError("result has an incompatible shape");
     }
 
@@ -63,9 +96,8 @@ void range_subset_impl(
         for (i64 neighbor = 0; neighbor < K; ++neighbor) {
             i64 source_range = neighbor + range - (K / 2 - Koffset) + start_range;
             source_range = std::clamp(source_range, i64{0}, range_gates - 1);
-            const i64 output_range = range * K + neighbor;
-            result.row(output_range) = iq.row(source_range).segment(
-                first_pulse, pulse_count);
+            write_look(result, range, K, neighbor,
+                iq.row(source_range).segment(first_pulse, pulse_count));
         }
     }
 }
@@ -84,8 +116,9 @@ void azimuth_subset_impl(
     }
 
     const i64 azimuth_count = static_cast<i64>(first_pulses.size());
-    const i64 pulse_count = static_cast<i64>(result.cols());
-    if (range_count < 0 || result.rows() < range_count * azimuth_count) {
+    const i64 pulse_count = azimuth_count == 0 ? 0 : last_pulses(0) - first_pulses(0) + 1;
+    if (range_count < 0 || result.rows() < subset_rows<Output>(range_count, azimuth_count) ||
+        (azimuth_count != 0 && result.cols() != subset_cols<Output>(pulse_count))) {
         throw ArgumentError("result has an incompatible shape");
     }
     if (start_range < 0 || start_range + range_count > iq.rows()) {
@@ -94,7 +127,7 @@ void azimuth_subset_impl(
 
     const i64 available_pulses = static_cast<i64>(iq.cols());
     for (i64 azimuth = 0; azimuth < azimuth_count; ++azimuth) {
-        if (first_pulses(azimuth) < 0 ||
+        if (pulse_count < 0 || first_pulses(azimuth) < 0 ||
             last_pulses(azimuth) >= available_pulses ||
             last_pulses(azimuth) - first_pulses(azimuth) + 1 != pulse_count) {
             throw ArgumentError("pulse bounds are incompatible with result");
@@ -103,9 +136,8 @@ void azimuth_subset_impl(
 
     for (i64 range = 0; range < range_count; ++range) {
         for (i64 azimuth = 0; azimuth < azimuth_count; ++azimuth) {
-            const i64 output_range = range * azimuth_count + azimuth;
-            result.row(output_range) = iq.row(range + start_range).segment(
-                first_pulses(azimuth), pulse_count);
+            write_look(result, range, azimuth_count, azimuth,
+                iq.row(range + start_range).segment(first_pulses(azimuth), pulse_count));
         }
     }
 }
@@ -156,6 +188,12 @@ NativeSubsetResult<Matrix> subset_iq_impl(
     }
 
     NativeSubsetResult<Matrix> result{Matrix(0, 0), range_count, swath_pulses};
+    const auto allocate = [&](i64 looks, i64 pulses) {
+        result.values.resize(subset_rows<Matrix>(range_count, looks), subset_cols<Matrix>(pulses));
+        if constexpr (is_mask<Matrix>) {
+            result.values.setZero();
+        }
+    };
 
     if (K > 1 && average_strategy == 0) {
         const i64 boundary_index = normalize_index(
@@ -180,7 +218,7 @@ NativeSubsetResult<Matrix> subset_iq_impl(
         swath_pulses = last_pulse - first_pulse + 1;
 
         if (!shape_only) {
-            result.values.resize(K * range_count, swath_pulses);
+            allocate(K, swath_pulses);
             range_subset_impl(
                 iq, result.values, K, Koffset, range_count,
                 start_range, first_pulse, last_pulse);
@@ -251,7 +289,7 @@ NativeSubsetResult<Matrix> subset_iq_impl(
         }
 
         if (!shape_only) {
-            result.values.resize(K * range_count, swath_pulses);
+            allocate(K, swath_pulses);
             azimuth_subset_impl(
                 iq, result.values, range_count, start_range,
                 first_pulses, last_pulses);
@@ -282,8 +320,15 @@ NativeSubsetResult<Matrix> subset_iq_impl(
             if (start_range < 0 || start_range + range_count > iq.rows()) {
                 throw BoundsError("range indices are out of bounds");
             }
-            result.values = iq.block(
-                start_range, first_pulse, range_count, swath_pulses);
+            if constexpr (is_mask<Matrix>) {
+                allocate(1, swath_pulses);
+                range_subset_impl(
+                    iq, result.values, 1, 0, range_count, start_range,
+                    first_pulse, last_pulse);
+            } else {
+                result.values = iq.block(
+                    start_range, first_pulse, range_count, swath_pulses);
+            }
         }
     }
 
@@ -369,6 +414,24 @@ Complex128SubsetResult subset_iq(
         pulse_boundaries, ranges, swath_pulses, K, Koffset,
         average_strategy, shape_only);
     return {std::move(result.values), result.range_count, result.pulse_count};
+}
+
+MaskVector subset_mask(
+    ConstMaskMatrixRef mask,
+    i64 azimuth_index,
+    i64 azimuth_count,
+    bool azimuth_increasing,
+    ConstInt64MatrixRef pulse_boundaries,
+    ConstInt64VectorRef ranges,
+    i64 swath_pulses,
+    i64 K,
+    i64 Koffset,
+    i64 average_strategy
+) {
+    return subset_iq_impl<MaskMatrix>(
+        mask, azimuth_index, azimuth_count, azimuth_increasing,
+        pulse_boundaries, ranges, swath_pulses, K, Koffset,
+        average_strategy, false).values.col(0);
 }
 
 }  // namespace frxx::proc::algs::res

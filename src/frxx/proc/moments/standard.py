@@ -45,7 +45,10 @@ def calculateDualPolPPIACF(
 	el = iq.el
 
 	time = iq.time
-	rkm = iq.rkm
+	range_gates = iq.rm
+	if gstep > 1:
+		range_gates = algs.res.averageAlongRange(range_gates[None, :], gstep)[0]
+	rkm = range_gates * np.float32(0.001)
 
 	zcalh, zcalv = tuple(iq.ds["Zcal"].values)
 	zcalh = zcalh+8
@@ -113,7 +116,7 @@ def calculateDualPolPPIACF(
 	m.setVolume(iq.vol)
 	m._cpyTime(iq, mTime)
 	m.setSweep(iq.sweep)
-	m.setRange(iq.rm, True)
+	m.setRange(range_gates, len(iq.rm) % gstep == 0)
 	m.setPosition(*iq.pos.values())
 	m.setScanningStrategy("ppi", iq.fixedAngle)
 	m.setAzimuth(mAz)
@@ -130,8 +133,18 @@ def calculateDualPolPPIACF(
 
 	mask = (flag_where(~(SNRH > SNRthresholddB[0]), SNRH_THRESHOLD)
 			| flag_where(~(SNRV > SNRthresholddB[1]), SNRV_THRESHOLD))
-	
-	m.setMask(mask, "Flag channels that do not pass their SNR threshold.")
+	iq_mask = iq.mask
+	if iq_mask is not None:
+		iq_mask = np.asarray(iq_mask)
+		group_starts = np.arange(0, iq_mask.shape[-2], gstep)
+		for ray, (start, stop) in enumerate(pulseBoundaries):
+			# The native ACF uses the second boundary as an exclusive stop.
+			flags = np.bitwise_or.reduce(iq_mask[..., start:stop], axis=-1)
+			if flags.ndim == 2:
+				flags = np.bitwise_or.reduce(flags, axis=0)
+			mask[ray] |= np.bitwise_or.reduceat(flags, group_starts)
+
+	m.setMask(mask, "Flags from contributing IQ samples and moment SNR thresholds.")
 
 	encoding = {
 		"dtype": "int16",

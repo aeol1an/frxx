@@ -24,6 +24,9 @@ frxx --registerdecoder custom my_decoder
 frxx --fromraw custom recording.dat --dest frxxIQ
 ```
 
+Use `frxx --addmask SLOT NAME` to name a user mask flag. Slots 0–15
+correspond to bits 48–63 and are available in `frxx.masks.FLAGS`.
+
 A processor must annotate its frxx data inputs and return the selected output
 type, or declare `-> None` when it edits an input of that type in place.
 Other named arguments become CLI options.

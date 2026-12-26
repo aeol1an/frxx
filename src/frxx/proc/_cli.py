@@ -23,6 +23,14 @@ _FORMATS = {
 _OUTPUT_DIRECTORIES = {"iq": "frxxIQ", "moments": "frxxM", "spectra": "frxxS"}
 
 
+class _AlgorithmArgumentParser(argparse.ArgumentParser):
+    def _parse_optional(self, token):
+        # Let float() handle negative infinity just like other numeric values.
+        if token.casefold() in ("-inf", "-infinity"):
+            return None
+        return super()._parse_optional(token)
+
+
 def _bool_arg(value):
     choices = {"true": True, "false": False, "1": True, "0": False}
     try:
@@ -63,7 +71,9 @@ def _add_parameters(parser, function, alternatives):
             continue
 
         options = {"type": annotation}
-        if annotation is bool:
+        if annotation is bool and parameter.default is False:
+            options = {"action": "store_true"}
+        elif annotation is bool:
             options = {"type": _bool_arg, "nargs": "?", "const": True, "metavar": "BOOL"}
         elif get_origin(annotation) is tuple:
             types = get_args(annotation)
@@ -191,7 +201,7 @@ def _algorithm_parser(kind, name, function, alternatives, prog="frxx"):
     return_type = get_type_hints(function).get("return")
     if return_type not in (type(None), output_type):
         raise TypeError(f"{name} must declare a {output_type.__name__} or None return type.")
-    parser = argparse.ArgumentParser(
+    parser = _AlgorithmArgumentParser(
         prog=f"{prog} --process --out {kind} {name}",
         description=function.__doc__,
         allow_abbrev=False,

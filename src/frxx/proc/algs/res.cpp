@@ -159,6 +159,33 @@ py::tuple subset_iq_py(
     });
 }
 
+native::MaskVector subset_mask_py(
+    py::array mask,
+    i64 azimuth_index,
+    i64 azimuth_count,
+    bool azimuth_increasing,
+    py::array pulse_boundaries,
+    py::array ranges,
+    i64 swath_pulses,
+    i64 K,
+    i64 Koffset,
+    i64 average_strategy
+) {
+    auto typed_mask = frxx::pybind::require_array<std::uint64_t, 2>(mask, "mask");
+    auto boundaries = frxx::pybind::require_array<i64, 2>(pulse_boundaries, "pulseBoundaries");
+    auto range_indices = frxx::pybind::require_array<i64, 1>(ranges, "iranges");
+    auto input = frxx::pybind::map_const_matrix_as<native::MaskMatrix>(typed_mask);
+    auto pulse_indices = map_const_int_matrix(boundaries);
+    auto range = map_const_int_vector(range_indices);
+    return translate_native_errors([&] {
+        py::gil_scoped_release release;
+        return native::subset_mask(
+            input, azimuth_index, azimuth_count, azimuth_increasing,
+            pulse_indices, range,
+            swath_pulses, K, Koffset, average_strategy);
+    });
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_res, module) {
@@ -177,4 +204,5 @@ PYBIND11_MODULE(_res, module) {
         py::arg("pulseBoundaries"), py::arg("iranges"), py::arg("swathPulses") = -1,
         py::arg("K") = 1, py::arg("KOffset") = 0, py::arg("avgStrat") = 1,
         py::arg("shapeOnly") = false);
+    module.def("_subsetMask", &subset_mask_py);
 }

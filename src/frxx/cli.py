@@ -290,6 +290,10 @@ def _configure_extensions(parser, args):
 	try:
 		if args["addpath"] is not None:
 			print(f"Added import path {USER_CONFIG.add_path(args['addpath'])}")
+		elif args["addmask"] is not None:
+			index, name = args["addmask"]
+			flag = USER_CONFIG.add_mask(int(index), name)
+			print(f"Registered mask {name} at bit {flag.bit_length() - 1}")
 		elif args["registerproc"] is not None:
 			from .proc._cli import validate_processor
 
@@ -329,6 +333,8 @@ def main(argv: list[str] | None = None) -> int:
 						  help="Use -p FORMAT to list processors, or -p FORMAT FUNCTION to select one.")
 	commands.add_argument("--addpath", type=Path, metavar="DIR",
 						  help="Append a directory to the configured Python import paths.")
+	commands.add_argument("--addmask", nargs=2, metavar=("SLOT", "NAME"),
+						  help="Name a user mask slot (0–15, corresponding to bits 48–63).")
 	commands.add_argument("--registerproc", nargs=2, metavar=("FORMAT", "FUNCTION"),
 						  help="Register a processor using a dotted Python function name.")
 	commands.add_argument("--registerdecoder", nargs=2, metavar=("NAME", "MODULE"),
@@ -370,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
 			parser.error(f"{flag} can only be used with {owners}.")
 	options = {dest: args[dest] for dest in active_options if dest in args}
 
-	if any(args[name] is not None for name in ("addpath", "registerproc", "registerdecoder")):
+	if any(args[name] is not None for name in ("addpath", "addmask", "registerproc", "registerdecoder")):
 		return _configure_extensions(parser, args)
 
 	if action == "process":

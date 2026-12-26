@@ -3,6 +3,7 @@
 #include <Eigen/Core>
 
 #include <complex>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -31,6 +32,10 @@ using Complex128Matrix = Eigen::Matrix<
 using Int64Matrix = Eigen::Matrix<
     frxx::utils::i64, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 using Int64Vector = Eigen::Matrix<frxx::utils::i64, Eigen::Dynamic, 1>;
+using MaskMatrix = Eigen::Matrix<
+    std::uint64_t, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+using MaskVector = Eigen::Matrix<std::uint64_t, Eigen::Dynamic, 1>;
+using ConstMaskMatrixRef = Eigen::Ref<const MaskMatrix, 0, DynamicStride>;
 
 using ConstComplex64MatrixRef = Eigen::Ref<
     const Complex64Matrix, 0, DynamicStride>;
@@ -157,6 +162,20 @@ Complex128SubsetResult subset_iq(
     frxx::utils::i64 Koffset = 0,
     frxx::utils::i64 average_strategy = 1,
     bool shape_only = false
+);
+
+/// OR the flags of every sample selected for each output gate.
+MaskVector subset_mask(
+    ConstMaskMatrixRef mask,
+    frxx::utils::i64 azimuth_index,
+    frxx::utils::i64 azimuth_count,
+    bool azimuth_increasing,
+    ConstInt64MatrixRef pulse_boundaries,
+    ConstInt64VectorRef ranges,
+    frxx::utils::i64 swath_pulses,
+    frxx::utils::i64 K,
+    frxx::utils::i64 Koffset,
+    frxx::utils::i64 average_strategy
 );
 
 }  // namespace frxx::proc::algs::res

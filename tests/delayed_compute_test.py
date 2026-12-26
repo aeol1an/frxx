@@ -63,24 +63,22 @@ def _product(*fields):
     m.setSNRThreshold([0])
     m.setBeamSpec(1, 0)
     m.setPulseBoundaries(np.array([[0, 0], [1, 2], [3, 3]], dtype=np.int64))
-    m.setMask(np.ones((3, 2), dtype=bool), "All valid.")
+    m.setMask(np.zeros((3, 2), dtype=np.uint64), "All valid.")
     for name in fields:
         m.addDataField(name, np.zeros((3, 2), dtype=np.float32), {"units": "dB"}, {"_FillValue": np.float32(np.nan)})
     return m
 
 
 class DelayedComputeTest(TestCase):
-    def test_legacy_iq_validity_reads_as_generic_invalidity(self):
+    def test_iq_rejects_non_uint64_mask_on_disk(self):
         with TemporaryDirectory() as directory:
             filename = Path(directory) / "frxxIQ.legacy.nc"
             _write_iq(filename)
             validity = np.array([[1, 0, 1, 1], [0, 1, 1, 0]], dtype=np.int8)
             with Dataset(filename, "r+") as disk:
                 disk.createVariable("mask", "i1", ("range", "time"))[:] = validity
-            with frxxDataFromFile(filename).ds as ds:
-                self.assertEqual(ds["mask"].dtype, np.dtype("uint64"))
-                np.testing.assert_array_equal(ds["mask"].values,
-                                              masks.flag_where(validity == 0, masks.IQ_INVALID))
+            with self.assertRaisesRegex(TypeError, "uint64"):
+                frxxDataFromFile(filename)
 
     def test_iq_mask_flags_round_trip_without_losing_bit_63(self):
         with TemporaryDirectory() as directory:
