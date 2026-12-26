@@ -32,6 +32,7 @@ _DATA_PATH_OPTIONS = {
 
 # Keys inside each action are argparse destinations. The rebase keys also
 # match the dependency types used in the file headers.
+_DEFAULT_QCIQ_DIR = object()
 _COMMAND_OPTIONS = {
 	"fromraw": {
 		"dest": _SHARED_OPTIONS["dest"],
@@ -43,7 +44,17 @@ _COMMAND_OPTIONS = {
 				   "help": "New directory for original raw source files."},
 		**_DATA_PATH_OPTIONS,
 	},
-	"qciq": {"dest": _SHARED_OPTIONS["dest"]},
+	"qciq": {
+		"dest": _SHARED_OPTIONS["dest"],
+		"saveqc": {"flags": ("--saveqc",), "nargs": "?", "const": Path("."), "type": Path, "metavar": "DIR",
+				   "help": "Save the QC plan JSON as case_qc.json in DIR (default: current directory)."},
+		"fromfile": {"flags": ("--fromfile",), "nargs": "?", "const": Path("case_qc.json"), "type": Path,
+					 "metavar": "FILE",
+					 "help": "Apply an existing QC JSON file without opening frxx-view (default: ./case_qc.json)."},
+		"editqc": {"flags": ("--editqc",), "nargs": "?", "const": Path("case_qc.json"), "type": Path,
+				   "metavar": "FILE",
+				   "help": "Edit an existing QC JSON file in frxx-view, overwrite it, and overwrite IQ outputs (default: ./case_qc.json)."},
+	},
 	"resolvevars": _VAR_OPTIONS,
 	"omitvars": _VAR_OPTIONS,
 	"process": {
@@ -309,6 +320,92 @@ def _configure_extensions(parser, args):
 	return 0
 
 
+def _import_qciq_viewer(parser):
+	try:
+		from frxxv.qciq import run
+	except ImportError as error:
+		if error.name in {"frxxv", "frxxv.qciq"}:
+			parser.error("--qciq requires a frxx-view installation with IQ QC support.")
+		parser.error(f"--qciq could not load frxx-view: {error}")
+	return run
+
+
+def _write_text_atomic(target: Path, content: str) -> None:
+	from tempfile import NamedTemporaryFile
+
+	target = target.expanduser()
+	target.parent.mkdir(parents=True, exist_ok=True)
+	with NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, prefix=".case_qc-",
+							suffix=".json", delete=False) as handle:
+		temporary = Path(handle.name)
+		handle.write(content)
+	try:
+		temporary.replace(target)
+	except BaseException:
+		temporary.unlink(missing_ok=True)
+		raise
+
+
+def _run_qciq(parser, raw_dir, options) -> int:
+	from .io.qciq import parse_qc_plan, write_qc_sweeps
+
+	modes = [name for name in ("saveqc", "fromfile", "editqc") if name in options]
+	if len(modes) > 1:
+		parser.error("--saveqc, --fromfile, and --editqc cannot be combined.")
+
+	dest = options.get("dest", Path("frxxIQ")).expanduser()
+	explicit_dir = None if raw_dir is _DEFAULT_QCIQ_DIR else raw_dir.expanduser()
+
+	if "fromfile" in options:
+		try:
+			plan_path = options["fromfile"].expanduser()
+			qc_json = plan_path.read_text(encoding="utf-8")
+			count = write_qc_sweeps(qc_json, dest, source_dir=explicit_dir, overwrite=False)
+			print(f"Wrote {count} IQ sweep file(s) to {dest.resolve()}.")
+			return 0
+		except (OSError, ValueError, RuntimeError, TypeError, IndexError, AttributeError, KeyError) as error:
+			print(error, file=sys.stderr)
+			return 1
+
+	if "editqc" in options:
+		try:
+			plan_path = options["editqc"].expanduser()
+			initial_qc = plan_path.read_text(encoding="utf-8")
+			plan = parse_qc_plan(initial_qc, source_dir=explicit_dir)
+		except (OSError, ValueError) as error:
+			print(error, file=sys.stderr)
+			return 1
+		run = _import_qciq_viewer(parser)
+		try:
+			qc_json = run(plan.source_dir, initial_qc=initial_qc)
+			if qc_json is None:
+				return 0
+			_write_text_atomic(plan_path, qc_json)
+			count = write_qc_sweeps(qc_json, dest, overwrite=True)
+			print(f"Wrote {count} IQ sweep file(s) to {dest.resolve()}.")
+			return 0
+		except (OSError, ValueError, RuntimeError, TypeError, IndexError, AttributeError, KeyError) as error:
+			print(error, file=sys.stderr)
+			return 1
+
+	run = _import_qciq_viewer(parser)
+	directory = Path(".") if explicit_dir is None else explicit_dir
+	try:
+		qc_json = run(directory)
+		if qc_json is None:
+			return 0
+		if "saveqc" in options:
+			save_dir = options["saveqc"].expanduser()
+			save_dir.mkdir(parents=True, exist_ok=True)
+			_write_text_atomic(save_dir / "case_qc.json", qc_json)
+		count = write_qc_sweeps(qc_json, dest, overwrite=False)
+		print(f"Wrote {count} IQ sweep file(s) to {dest.resolve()}.")
+		return 0
+	except (OSError, ValueError, RuntimeError, TypeError, IndexError, AttributeError, KeyError) as error:
+		print(error, file=sys.stderr)
+		return 1
+
+
 def _add_options(parser, options):
 	for dest, spec in options.items():
 		flags = spec["flags"]
@@ -343,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
 						  help="Convert raw inputs. Specify a decoder (such as rk), then files or globs.")
 	commands.add_argument("-r", "--rebase", nargs="?", const=Path("."), type=Path, metavar="DIR",
 						  help="Update links in *frxx*.nc files in DIR (default: current directory).")
-	commands.add_argument("--qciq", nargs="?", const=Path("."), type=Path, metavar="DIR",
+	commands.add_argument("--qciq", nargs="?", const=_DEFAULT_QCIQ_DIR, type=Path, metavar="DIR",
 						  help="Plot pointing angles from frxxIQ.*.nc files in DIR (default: current directory).")
 	commands.add_argument("--resolvevars", nargs="+", metavar="VAR",
 						  help="Store the named deferred fields in matching frxx files.")
@@ -445,17 +542,7 @@ def main(argv: list[str] | None = None) -> int:
 		return _rebase(directory, {kind: path.expanduser().resolve() for kind, path in options.items()})
 
 	if action == "qciq":
-		try:
-			from frxxv.qciq import run
-		except ImportError as error:
-			if error.name in {"frxxv", "frxxv.qciq"}:
-				parser.error("--qciq requires a frxx-view installation with IQ QC support.")
-			parser.error(f"--qciq could not load frxx-view: {error}")
-		try:
-			return run(args[action].expanduser(), dest=options.get("dest", Path("frxxIQ")).expanduser())
-		except (OSError, ValueError) as error:
-			print(error, file=sys.stderr)
-			return 1
+		return _run_qciq(parser, args[action], options)
 
 	parser.print_help()
 	return 0

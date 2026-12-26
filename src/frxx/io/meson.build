@@ -1,6 +1,7 @@
 python_sources = files(
     '__init__.py',
-    'caseManager.py'
+    'caseManager.py',
+    'qciq.py',
 )
 
 py.install_sources(

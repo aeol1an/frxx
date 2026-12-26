@@ -51,14 +51,170 @@ class CLITest(TestCase):
 
     def test_qciq_accepts_a_destination_and_defaults_to_frxx_iq(self):
         viewer = ModuleType("frxxv.qciq")
-        viewer.run = Mock(return_value=0)
-        with patch.dict(sys.modules, {"frxxv.qciq": viewer}):
+        plan_json = json.dumps({
+            "version": "1.0",
+            "source_dir": "inputs",
+            "files": [{"path": "frxxIQ.a.nc", "pulses": 4}],
+            "sweeps": [{"volume": 0, "sweep": 0, "fragments": [{"file": 0, "pulses": [0, 3]}]}],
+        }, indent="\t")
+        viewer.run = Mock(return_value=plan_json)
+        with patch.dict(sys.modules, {"frxxv.qciq": viewer}), \
+             patch("frxx.io.qciq.write_qc_sweeps", return_value=1) as writer, \
+             redirect_stdout(StringIO()):
             self.assertEqual(main(["--qciq", "inputs"]), 0)
             self.assertEqual(main(["--qciq", "inputs", "--dest", "selected"]), 0)
         self.assertEqual(
             [(call.args, call.kwargs) for call in viewer.run.call_args_list],
-            [((Path("inputs"),), {"dest": Path("frxxIQ")}), ((Path("inputs"),), {"dest": Path("selected")})],
+            [((Path("inputs"),), {}), ((Path("inputs"),), {})],
         )
+        self.assertEqual(
+            [(call.args, call.kwargs) for call in writer.call_args_list],
+            [
+                ((plan_json, Path("frxxIQ")), {"overwrite": False}),
+                ((plan_json, Path("selected")), {"overwrite": False}),
+            ],
+        )
+
+    def test_qciq_cancel_skips_write(self):
+        viewer = ModuleType("frxxv.qciq")
+        viewer.run = Mock(return_value=None)
+        with patch.dict(sys.modules, {"frxxv.qciq": viewer}), \
+             patch("frxx.io.qciq.write_qc_sweeps") as writer:
+            self.assertEqual(main(["--qciq", "inputs"]), 0)
+        writer.assert_not_called()
+
+    def test_qciq_saveqc_fromfile_and_editqc_end_to_end(self):
+        import numpy as np
+        from frxx.core import IQ
+        from frxx.io import frxxDataFromFile
+
+        def write_iq(path: Path, start_time: float, sample_offset: int):
+            iq = IQ()
+            iq.setInstrument("RaXPol", "OU", "Test")
+            iq.setVolume()
+            iq.setTime(np.arange(start_time, start_time + 4.0), start_time, start_time + 3.0)
+            iq.setSweep()
+            iq.setRange(np.array([15, 45], dtype=np.float32), True)
+            iq.setPosition(0, 0, 0)
+            iq.setScanningStrategy("ppi", 0)
+            ones = np.ones(4, dtype=np.float32)
+            iq.setAzimuth(ones)
+            iq.setElevation(ones)
+            iq.setPulseWidthSeconds(ones)
+            iq.setPrtSeconds(ones)
+            iq.setWavelengthMeters(ones)
+            iq.setPhaseDirection()
+            iq.setPol(1)
+            iq.setNoisedB([1])
+            iq.setCal([1])
+            iq.setSourceFile(path.with_name("original.rkc"))
+            samples = (np.arange(16, dtype=np.int16) + sample_offset).reshape(1, 2, 4, 2)
+            iq.addDataField("iq_raw", samples, {}, {})
+            iq.save(path)
+            return samples
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            src = root / "raw_iq"
+            src.mkdir()
+            s1 = write_iq(src / "frxxIQ.001.nc", 10.0, 0)
+            s2 = write_iq(src / "frxxIQ.002.nc", 20.0, 100)
+            qc_dir = root / "qc_plans"
+            dest1 = root / "out1"
+            dest2 = root / "out2"
+
+            plan1 = {
+                "version": "1.0",
+                "source_dir": pathToJson(src),
+                "files": [
+                    {"path": "frxxIQ.001.nc", "pulses": 4},
+                    {"path": "frxxIQ.002.nc", "pulses": 4},
+                ],
+                "sweeps": [
+                    {
+                        "volume": 0,
+                        "sweep": 0,
+                        "fragments": [
+                            {"file": 0, "pulses": [0, 0]},
+                            {"file": 0, "pulses": [3, 3]},
+                            {"file": 1, "pulses": [0, 1]},
+                        ],
+                    },
+                ],
+            }
+            plan1_json = json.dumps(plan1, indent="\t")
+
+            # 1) --qciq --saveqc saves case_qc.json and writes IQ files
+            viewer = ModuleType("frxxv.qciq")
+            viewer.run = Mock(return_value=plan1_json)
+            with patch.dict(sys.modules, {"frxxv.qciq": viewer}), redirect_stdout(StringIO()):
+                self.assertEqual(
+                    main(["--qciq", str(src), "--saveqc", str(qc_dir), "--dest", str(dest1)]),
+                    0,
+                )
+            saved_plan = qc_dir / "case_qc.json"
+            self.assertEqual(saved_plan.read_text(encoding="utf-8"), plan1_json)
+            outputs1 = sorted(dest1.glob("frxxIQ.*.nc"))
+            self.assertEqual(len(outputs1), 1)
+            reopened = frxxDataFromFile(outputs1[0])
+            with reopened.ds:
+                resolved = reopened.ds["iq_raw"].compute(scheduler="synchronous").values
+            expected = np.concatenate([s1[:, :, 0:1, :], s1[:, :, 3:4, :], s2[:, :, 0:2, :]], axis=2)
+            np.testing.assert_array_equal(resolved, expected)
+
+            # 2) --fromfile skips frxx-view completely and writes to dest2
+            with patch.dict(sys.modules, {"frxxv": None, "frxxv.qciq": None}), redirect_stdout(StringIO()):
+                self.assertEqual(
+                    main(["--qciq", "--fromfile", str(saved_plan), "--dest", str(dest2)]),
+                    0,
+                )
+            self.assertEqual(len(list(dest2.glob("frxxIQ.*.nc"))), 1)
+            # Refuses to overwrite existing output without --editqc
+            with patch.dict(sys.modules, {"frxxv": None, "frxxv.qciq": None}), redirect_stderr(StringIO()) as stderr:
+                self.assertEqual(
+                    main(["--qciq", "--fromfile", str(saved_plan), "--dest", str(dest2)]),
+                    1,
+                )
+            self.assertIn("Output already exists", stderr.getvalue())
+
+            # 3) --editqc loads saved_plan, passes initial_qc to viewer, overwrites saved_plan and dest1
+            plan2 = {
+                **plan1,
+                "sweeps": [
+                    {
+                        "volume": 0,
+                        "sweep": 0,
+                        "fragments": [
+                            {"file": 0, "pulses": [0, 2]},
+                        ],
+                    },
+                ],
+            }
+            plan2_json = json.dumps(plan2, indent="\t")
+            viewer.run = Mock(return_value=plan2_json)
+            with patch.dict(sys.modules, {"frxxv.qciq": viewer}), redirect_stdout(StringIO()):
+                self.assertEqual(
+                    main(["--qciq", "--editqc", str(saved_plan), "--dest", str(dest1)]),
+                    0,
+                )
+            viewer.run.assert_called_once_with(src, initial_qc=plan1_json)
+            self.assertEqual(saved_plan.read_text(encoding="utf-8"), plan2_json)
+            reopened2 = frxxDataFromFile(outputs1[0])
+            with reopened2.ds:
+                resolved2 = reopened2.ds["iq_raw"].compute(scheduler="synchronous").values
+            np.testing.assert_array_equal(resolved2, s1[:, :, 0:3, :])
+
+    def test_qciq_rejects_conflicting_qc_mode_options(self):
+        for extra in (
+            ["--saveqc", "--fromfile"],
+            ["--saveqc", "--editqc"],
+            ["--fromfile", "--editqc"],
+        ):
+            with self.subTest(extra=extra), redirect_stderr(StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    main(["--qciq", *extra])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("cannot be combined", stderr.getvalue())
 
     def test_qciq_requires_the_optional_viewer(self):
         with patch.dict(sys.modules, {"frxxv": None, "frxxv.qciq": None}):
