@@ -51,21 +51,25 @@ def enableKeyboardShortcuts():
     plt.rcParams['keymap.forward'].append('right')
 
 class iPyart:
-    #import pyart
     def __init__(self, cfradDir, startFilenum):
         if matplotlib.get_backend().lower() != 'tkagg':
             raise RuntimeError("Cannot run interactive display with current backend. "
                                "Switch to Tkagg with 'matplotlib.use(backend=\"TkAgg\")' "
                                "or if using jupyter, '%matplotlib tk.'")
+        try:
+            import pyart
+        except ImportError as error:
+            raise ImportError("The iPyart display requires arm_pyart.") from error
+        self._pyart = pyart
         self.files = sorted(Path(cfradDir).iterdir(), key=lambda x: x.name)
         self.maxFiles = len(self.files)
         self.curFileNum = startFilenum
         self.curFileName = self.files[self.curFileNum].name
         dealiasPath = self.files[self.curFileNum].parent/"dealias"/self.curFileName
         if dealiasPath.exists():
-            self.currentRadarObj = pyart.io.read(dealiasPath)
+            self.currentRadarObj = self._pyart.io.read(dealiasPath)
         else:
-            self.currentRadarObj = pyart.io.read(self.files[self.curFileNum])
+            self.currentRadarObj = self._pyart.io.read(self.files[self.curFileNum])
 
         self.singleFileMode = False
         self.singleFieldMode = False
@@ -118,9 +122,9 @@ class iPyart:
         
         dealiasPath = self.files[self.curFileNum].parent/"dealias"/self.curFileName
         if dealiasPath.exists():
-            self.currentRadarObj = pyart.io.read(dealiasPath)
+            self.currentRadarObj = self._pyart.io.read(dealiasPath)
         else:
-            self.currentRadarObj = pyart.io.read(self.files[self.curFileNum])
+            self.currentRadarObj = self._pyart.io.read(self.files[self.curFileNum])
         
         if (self.currentField == 'VEL'):
             if ('CORVEL' in self.currentRadarObj.fields.keys()):
@@ -133,7 +137,7 @@ class iPyart:
         norm = fieldPlotting['norm']
         cmap = fieldPlotting['cmap']
 
-        self.radarDisplay = pyart.graph.RadarDisplay(self.currentRadarObj)
+        self.radarDisplay = self._pyart.graph.RadarDisplay(self.currentRadarObj)
         self.radarDisplay.set_limits(xlim=current_xlims, ylim=current_ylims)
         self.radarDisplay.plot_ppi(field, norm=norm, cmap=cmap)
 
@@ -182,7 +186,7 @@ class iPyart:
         norm = fieldPlotting['norm']
         cmap = fieldPlotting['cmap']
 
-        self.radarDisplay = pyart.graph.RadarDisplay(self.currentRadarObj)
+        self.radarDisplay = self._pyart.graph.RadarDisplay(self.currentRadarObj)
         self.radarDisplay.set_limits(xlim=current_xlims, ylim=current_ylims)
         self.radarDisplay.plot_ppi(field, norm=norm, cmap=cmap)
         
@@ -205,7 +209,7 @@ class iPyart:
         initField = getPlottableFields(self.currentRadarObj.get_nyquist_vel(0))[initFieldName]
         norm = initField['norm']
         cmap = initField['cmap']
-        self.radarDisplay = pyart.graph.RadarDisplay(self.currentRadarObj)
+        self.radarDisplay = self._pyart.graph.RadarDisplay(self.currentRadarObj)
         self.radarDisplay.plot_ppi(initFieldName, norm=norm, cmap=cmap)
         self.isShowing = True
 
@@ -320,4 +324,4 @@ class iPyart:
         return str(self.files[self.curFileNum])
     
     def updateFromDisk(self):
-        self.currentRadarObj = pyart.io.read(self.files[self.curFileNum])
+        self.currentRadarObj = self._pyart.io.read(self.files[self.curFileNum])

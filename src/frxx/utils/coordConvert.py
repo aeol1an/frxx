@@ -4,6 +4,8 @@ import time
 
 from numpy.typing import NDArray
 
+from .radarGeometry import cartesian_to_geographic_aeqd
+
 def cart2polar(x: float, y: float):
     r = np.sqrt(x**2 + y**2)
     az = -np.arctan2(y, x) + (np.pi / 2)
@@ -58,8 +60,6 @@ def getElevations(
         
 
 def beamHeightWithRadarHeight(rKm, az, el, radarHtM, radarLat, radarLon) -> NDArray:
-    from pyart.core import cartesian_to_geographic_aeqd
-
     radarLocEl = getElevations(np.array([radarLat]), np.array([radarLon]))
     
     theta_e = np.deg2rad(el)

@@ -16,6 +16,7 @@ import matplotlib.patheffects as pe
 import matplotlib.text as mtext
 
 from frxx.utils.angleSplitter import trimSurveillance
+from frxx.utils.radarGeometry import ppi_geometry
 
 def elementMultuplier(scaleRate, width, aspectRatioWH):
 	return 1 + scaleRate*(max(width, width/aspectRatioWH)/2-1) #width multiplier
@@ -74,21 +75,9 @@ def plotPPI(
 		fig = Figure(figsize=(width, width*aspectRatio), dpi=dpi)
 	ax = fig.add_axes((0, 0, 1, 1))
 	
-	from pyart.core.transforms import antenna_vectors_to_cartesian
 	if geometry is None:
-		xx_plot, yy_plot, _ = antenna_vectors_to_cartesian(
-			ranges=rangesKM,
-			azimuths=azimuths,
-			elevations=[elevation],
-			edges=True,
-		)
-		corners = np.stack((xx_plot, yy_plot), axis=-1)
-		xx, yy, _ = antenna_vectors_to_cartesian(
-			ranges=rangesKM,
-			azimuths=azimuths,
-			elevations=[elevation],
-			edges=False,
-		)
+		# Preserve the range scale used by existing PPI axes and cached geometry.
+		xx, yy, corners = ppi_geometry(rangesKM, azimuths, elevation)
 
 	if (xlim is None) != (yCenter is None):
 		raise ValueError("xlim and yCenter should be set together.")

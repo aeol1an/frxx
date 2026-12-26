@@ -32,8 +32,8 @@ dependencies = [
     "pytz",
     "netCDF4",
     "xarray",
+    "dask[array]",
     "requests",
-    "arm_pyart",
     "cmweather",
 ]
 

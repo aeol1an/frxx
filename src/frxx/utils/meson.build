@@ -7,6 +7,7 @@ python_sources = files(
     'cppHelpers.py',
     'windows.py',
     'pathUtils.py',
+    'radarGeometry.py',
     'sourceFileUtils.py',
     'stringUtils.py'
 )
@@ -21,6 +22,7 @@ utils_extensions = {
     '_angleSplitter': 'angleSplitter.cpp',
     '_freqResolution': 'freqResolution.cpp',
     '_cppHelpers': 'cppHelpers.cpp',
+    '_radarGeometry': 'radarGeometry.cpp',
     '_windows': 'windows.cpp',
 }
 
