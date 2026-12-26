@@ -87,8 +87,8 @@ jobs:
           wheels=(dist/*.whl)
           sdists=(dist/*.tar.gz)
 
-          if (( ${#wheels[@]} != 24 )); then
-            echo "Expected 24 wheels (4 Python versions x 6 platforms), found ${#wheels[@]}."
+          if (( ${#wheels[@]} != 20 )); then
+            echo "Expected 20 wheels (4 Python versions x 5 platforms), found ${#wheels[@]}."
             find dist -type f -print
             exit 1
           fi
@@ -154,8 +154,8 @@ jobs:
           shopt -s nullglob
           wheels=(dist/*.whl)
           sdists=(dist/*.tar.gz)
-          if (( ${#wheels[@]} != 24 || ${#sdists[@]} != 1 )); then
-            echo "Expected 24 wheels and 1 sdist, found ${#wheels[@]} wheels and ${#sdists[@]} sdists."
+          if (( ${#wheels[@]} != 20 || ${#sdists[@]} != 1 )); then
+            echo "Expected 20 wheels and 1 sdist, found ${#wheels[@]} wheels and ${#sdists[@]} sdists."
             find dist -type f -print
             exit 1
           fi
