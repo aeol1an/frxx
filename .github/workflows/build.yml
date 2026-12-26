@@ -79,6 +79,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Activate MSVC so meson-python compiles with cl.exe instead of falling back
+      # to MinGW g++ on PATH (which links against unbundled libstdc++/libgcc DLLs).
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch == 'ARM64' && 'arm64' || 'x64' }}
+
       # Note on Windows ARM64 testing:
       # cibuildwheel installs all runtime dependencies before running CIBW_TEST_COMMAND.
       # Third-party scientific packages (such as netCDF4 or older numpy/matplotlib
