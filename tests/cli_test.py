@@ -128,16 +128,16 @@ class CLITest(TestCase):
                 self.assertEqual(main([
                     "--fromraw", "rk", "--correctedLat=34.51249", "--correctedLon", "-99.56151",
                     str(source), "--instrName", "Adjusted RaXPol", "--dest", str(root),
-                    "--reader_kwargs", '{"maxPulse": 12}',
+                    "--maxPulse", "12", "--posFilename", "position.txt",
                 ]), 0)
             read.assert_called_once_with(
                 source, copy=False, correctedLat=34.51249, correctedLon=-99.56151,
-                instrName="Adjusted RaXPol", reader_kwargs={"maxPulse": 12},
+                instrName="Adjusted RaXPol", maxPulse=12, posFilename="position.txt",
             )
             recipe = iq.setDelayedCompute.call_args.args[0]
             computation, = json.loads(recipe.toJson())["computations"]
             self.assertEqual(computation["kwargs"], {
-                "maxPulse": 12, "path": pathToJson(source.name), "ranges": [[0, 11]],
+                "maxPulse": 12, "posFilename": "position.txt", "path": pathToJson(source.name), "ranges": [[0, 11]],
             })
 
     def test_rebase_rejects_decoder_options(self):

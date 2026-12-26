@@ -40,7 +40,7 @@ def test_custom_processor_and_decoder_round_trip(tmp_path, config, capsys):
             array = iq.ds["iq_compressed"].data
             iq.addDataField("scaled", array * scale, {}, {})
 
-        def readIQ(path, *, copy=False, reader_kwargs=None):
+        def readIQ(path, *, copy=False, scale=1):
             data = frxxDataFromFile(path, chunked=not copy)
             data.setSourceFile(path)
             return data
@@ -79,7 +79,7 @@ def test_custom_processor_and_decoder_round_trip(tmp_path, config, capsys):
             np.testing.assert_allclose(processed.ds["scaled"].values, processed.ds["iq_compressed"].values * 3)
 
         assert cli.main(["--fromraw", "fixture", str(source), "--dest", str(tmp_path / "headers"),
-                         "--reader_kwargs", '{"scale": 2}']) == 0
+                         "--scale", "2"]) == 0
         header = tmp_path / "headers" / source.name
         with xr.open_dataset(header, decode_times=False) as disk:
             assert "iq_compressed" not in disk

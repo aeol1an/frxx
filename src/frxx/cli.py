@@ -315,7 +315,8 @@ def _add_options(parser, options):
 def main(argv: list[str] | None = None) -> int:
 	parser = argparse.ArgumentParser(
 		description="Convert and QC raw IQ, process radar data, edit stored fields, or rebase file links.",
-		epilog=("With --fromraw, extra --name VALUE options go to the selected decoder. "
+		epilog=("With --fromraw, extra --name VALUE options are passed as kwargs to readIQ. "
+				"Example: frxx --fromraw rk recording.rkr --maxPulse 12. "
 				"For algorithm options, use --process --out FORMAT FUNCTION --help."),
 		add_help=False,
 		allow_abbrev=False,

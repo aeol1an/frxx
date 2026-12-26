@@ -37,13 +37,11 @@ arguments, attaches a delayed-compute recipe, and returns the field names to
 omit. Processors must defer computing their data when called with
 `delayed=True`.
 
-A decoder module provides `readIQ(path, *, copy=False, **kwargs)`, returning
-an IQ object with its source file set, and `readIQBlock(path, *, ranges,
-**kwargs)`, returning samples ordered as polarization, range, time, and IQ
-component. The block reader accepts a path JSON object or a path, and pulse
-ranges are inclusive. If a decoder produces multiple fields, the block reader
-returns a mapping from field names to arrays. Pass options that should also
-reach the block reader through `--reader_kwargs` as a JSON object.
+With `--fromraw`, pass kwargs to the decoder's `readIQ` as `--name VALUE`.
+
+```sh
+frxx --fromraw rk recording.rkr --maxPulse 12
+```
 
 The platform-specific frxx config directory contains `frxx.json`. Set
 `FRXX_CONFIG` to use a different file. The config stores `python_paths` as a

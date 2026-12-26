@@ -1,6 +1,7 @@
 """CLI processor and raw decoder registries."""
 
 from importlib import import_module
+from inspect import Parameter, signature
 import json
 
 from .config import OUTPUT_FORMATS, USER_CONFIG, dotted_name
@@ -99,8 +100,13 @@ def decoder_reader(target):
         iq = module.readIQ(path, **{"copy": copy_iq, **kwargs})
         try:
             source, = json.loads(iq.ds.attrs["source_files"])["files"]
+            block_options = signature(module.readIQBlock).parameters
             block_kwargs = {
-                **(kwargs.get("reader_kwargs") or {}),
+                **{
+                    name: kwargs[name]
+                    for name, param in block_options.items()
+                    if name in kwargs and param.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+                },
                 "path": source["file"],
                 "ranges": source["idx"],
             }

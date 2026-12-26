@@ -900,12 +900,12 @@ def readIQ(
     tzStr: str = 'US/Central', instrName: str = "RaXPol", 
     institution: str = "The University of Oklahoma",
     correctedLat: float | None = None, correctedLon: float | None = None,
-    *, reader_kwargs: dict | None = None,
+    *, maxPulse: int | None = None, posFilename: str | Path | None = None,
+    verbose: bool = False,
 ) -> IQ:
     """Read raw returns as iq_raw and compressed returns as iq."""
     ret = IQ()
-    options = {"verbose": False, **(reader_kwargs or {})}
-    rkc = rkcfile(path, **options)
+    rkc = rkcfile(path, maxPulse=maxPulse, posFilename=posFilename, verbose=verbose)
 
     if correctedLat is not None:
         rkc.header['desc']['latitude'] = correctedLat
@@ -1001,11 +1001,15 @@ def readIQ(
     return ret
 
 
-def readIQBlock(path: str | Path | dict, *, ranges, **reader_kwargs) -> NDArray:
+def readIQBlock(
+    path: str | Path | dict, *, ranges, maxPulse: int | None = None,
+    posFilename: str | Path | None = None, verbose: bool = False,
+) -> NDArray:
     """Read inclusive pulse ranges with one file-level RadarKit reader."""
     if isinstance(path, dict):
         path = pathUtils.jsonToPath(path)
-    reader = rkcfile(path, **{"verbose": False, **reader_kwargs})
+    # The position override only affects metadata, which is already saved.
+    reader = rkcfile(path, maxPulse=maxPulse, verbose=verbose)
     pulses = reader.pulses["iq"]
     if not ranges or any(not 0 <= start <= end < len(pulses) for start, end in ranges):
         raise IndexError(f"Saved IQ pulse ranges are outside {path}.")
