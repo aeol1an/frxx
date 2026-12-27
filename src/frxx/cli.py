@@ -54,7 +54,9 @@ _COMMAND_OPTIONS = {
 					 "help": "Apply an existing QC JSON file without opening frxx-view (default: ./case_qc.json)."},
 		"editqc": {"flags": ("--editqc",), "nargs": "?", "const": Path("case_qc.json"), "type": Path,
 				   "metavar": "FILE",
-				   "help": "Edit an existing QC JSON file in frxx-view, overwrite it, and overwrite IQ outputs (default: ./case_qc.json)."},
+				   "help": "Edit an existing QC JSON file in frxx-view and overwrite it (default: ./case_qc.json). Add --apply to also overwrite IQ outputs."},
+		"apply": {"flags": ("--apply",), "action": "store_true",
+				  "help": "With --editqc, also write/overwrite IQ sweep files in --dest after updating the JSON."},
 	},
 	"resolvevars": _VAR_OPTIONS,
 	"omitvars": _VAR_OPTIONS,
@@ -353,6 +355,8 @@ def _run_qciq(parser, raw_dir, options) -> int:
 	modes = [name for name in ("saveqc", "fromfile", "editqc") if name in options]
 	if len(modes) > 1:
 		parser.error("--saveqc, --fromfile, and --editqc cannot be combined.")
+	if options.get("apply", False) and "editqc" not in options:
+		parser.error("--apply can only be used with --editqc.")
 
 	dest = options.get("dest", Path("iq")).expanduser()
 	if raw_dir is not _DEFAULT_QCIQ_DIR and "source_dir" in options:
@@ -387,10 +391,13 @@ def _run_qciq(parser, raw_dir, options) -> int:
 		try:
 			qc_json = run(plan.source_dir, initial_qc=initial_qc)
 			if qc_json is None:
+				print("No edits were saved.")
 				return 0
 			_write_text_atomic(plan_path, qc_json)
-			count = write_qc_sweeps(qc_json, dest, overwrite=True)
-			print(f"Wrote {count} IQ sweep file(s) to {dest.resolve()}.")
+			print(f"Updated QC plan: {plan_path.resolve()}.")
+			if options.get("apply", False):
+				count = write_qc_sweeps(qc_json, dest, overwrite=True)
+				print(f"Wrote {count} IQ sweep file(s) to {dest.resolve()}.")
 			return 0
 		except (OSError, ValueError, RuntimeError, TypeError, IndexError, AttributeError, KeyError) as error:
 			print(error, file=sys.stderr)
@@ -401,6 +408,7 @@ def _run_qciq(parser, raw_dir, options) -> int:
 	try:
 		qc_json = run(directory)
 		if qc_json is None:
+			print("No edits were saved.")
 			return 0
 		if "saveqc" in options:
 			save_dir = options["saveqc"].expanduser()

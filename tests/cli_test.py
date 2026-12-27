@@ -87,9 +87,11 @@ class CLITest(TestCase):
         viewer = ModuleType("frxxv.qciq")
         viewer.run = Mock(return_value=None)
         with patch.dict(sys.modules, {"frxxv.qciq": viewer}), \
-             patch("frxx.io.qciq.write_qc_sweeps") as writer:
+             patch("frxx.io.qciq.write_qc_sweeps") as writer, \
+             redirect_stdout(StringIO()) as stdout:
             self.assertEqual(main(["--qciq", "inputs"]), 0)
         writer.assert_not_called()
+        self.assertIn("No edits were saved.", stdout.getvalue())
 
     def test_qciq_saveqc_fromfile_and_editqc_end_to_end(self):
         import numpy as np
@@ -185,7 +187,7 @@ class CLITest(TestCase):
                 )
             self.assertIn("Output already exists", stderr.getvalue())
 
-            # 3) --editqc loads saved_plan, passes initial_qc to viewer, overwrites saved_plan and dest1
+            # 3) --editqc without --apply updates saved_plan only (leaves dest1 untouched)
             plan2 = {
                 **plan1,
                 "sweeps": [
@@ -207,10 +209,28 @@ class CLITest(TestCase):
                 )
             viewer.run.assert_called_once_with(src, initial_qc=plan1_json)
             self.assertEqual(saved_plan.read_text(encoding="utf-8"), plan2_json)
+            reopened_unchanged = frxxDataFromFile(outputs1[0])
+            with reopened_unchanged.ds:
+                resolved_unchanged = reopened_unchanged.ds["iq_raw"].compute(scheduler="synchronous").values
+            np.testing.assert_array_equal(resolved_unchanged, expected)
+
+            # 4) --editqc --apply updates saved_plan and overwrites dest1
+            viewer.run = Mock(return_value=plan2_json)
+            with patch.dict(sys.modules, {"frxxv.qciq": viewer}), redirect_stdout(StringIO()):
+                self.assertEqual(
+                    main(["--qciq", "--editqc", str(saved_plan), "--apply", "--dest", str(dest1)]),
+                    0,
+                )
             reopened2 = frxxDataFromFile(outputs1[0])
             with reopened2.ds:
                 resolved2 = reopened2.ds["iq_raw"].compute(scheduler="synchronous").values
             np.testing.assert_array_equal(resolved2, s1[:, :, 0:3, :])
+
+    def test_qciq_apply_requires_editqc(self):
+        with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+            main(["--qciq", "--apply"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--apply can only be used with --editqc.", stderr.getvalue())
 
     def test_qciq_rejects_conflicting_qc_mode_options(self):
         for extra in (

@@ -269,3 +269,62 @@ def test_process_moments_and_spectra_pipeline(tmp_path, capsys):
         np.testing.assert_array_equal(moment.pb, beam_spectrum.pb)
         np.testing.assert_array_equal(moment.ds["SNR_threshold"].values, [-np.inf, 12])
         np.testing.assert_array_equal(beam_spectrum.ds["SNR_threshold"].values, [-12.5, -np.inf])
+
+
+def test_lazy_acf_moments_defers_fields_and_mask_in_memory_and_on_disk(tmp_path):
+    import dask.array as da
+    from netCDF4 import Dataset
+    from frxx.proc.moments.standard import calculateDualPolPPIACF
+
+    iq_path = _write_iq(tmp_path / "iq")
+    eager_dir = tmp_path / "eager_moments"
+    lazy_dir = tmp_path / "lazy_moments"
+
+    # In-memory delayed=True keeps all 8 moment fields and mask as lazy Dask arrays
+    iq = frxxDataFromFile(iq_path)
+    try:
+        eager_mem = calculateDualPolPPIACF(
+            iq, azSpacingDeg=1, beamOverlapDeg=0, SNRthresholddB=(15.0, -np.inf), iq_iq="iq_compressed",
+        )
+        lazy_mem = calculateDualPolPPIACF(
+            iq, azSpacingDeg=1, beamOverlapDeg=0, SNRthresholddB=(15.0, -np.inf), delayed=True, iq_iq="iq_compressed",
+        )
+        assert isinstance(lazy_mem.ds["DBZ"].data, da.Array)
+        assert isinstance(lazy_mem.ds["mask"].data, da.Array)
+        np.testing.assert_allclose(lazy_mem.ds["DBZ"].values, eager_mem.ds["DBZ"].values, equal_nan=True)
+        np.testing.assert_array_equal(lazy_mem.ds["mask"].values, eager_mem.ds["mask"].values)
+    finally:
+        iq.ds.close()
+
+    # On-disk --lazy omits fields + mask from disk and restores them identically via DelayedCompute
+    assert main([
+        "-p", "moments", "standard.calculateDualPolPPIACF",
+        "--iqsrc", str(iq_path), "--dest", str(eager_dir),
+        "--azSpacingDeg", "1", "--beamOverlapDeg", "0",
+        "--SNRthresholddB", "15", "-inf", "--iq_iq", "iq_compressed",
+    ]) == 0
+    assert main([
+        "--lazy", "-p", "moments", "standard.calculateDualPolPPIACF",
+        "--iqsrc", str(iq_path), "--dest", str(lazy_dir),
+        "--azSpacingDeg", "1", "--beamOverlapDeg", "0",
+        "--SNRthresholddB", "15", "-inf", "--iq_iq", "iq_compressed",
+    ]) == 0
+
+    suffix = iq_path.name.removeprefix("frxxIQ.")
+    eager_path = eager_dir / f"cfrad.frxxM.{suffix}"
+    lazy_path = lazy_dir / f"cfrad.frxxM.{suffix}"
+    with Dataset(lazy_path) as disk:
+        for omitted in ("DBZ", "VEL", "WIDTH", "ZDR", "PHIDP", "RHOHV", "SNRH", "SNRV", "mask"):
+            assert omitted not in disk.variables
+
+    eager_disk = frxxDataFromFile(eager_path)
+    lazy_disk = frxxDataFromFile(lazy_path)
+    try:
+        assert isinstance(lazy_disk.ds["DBZ"].data, da.Array)
+        assert isinstance(lazy_disk.ds["mask"].data, da.Array)
+        np.testing.assert_allclose(lazy_disk.ds["DBZ"].values, eager_disk.ds["DBZ"].values, atol=0.02, equal_nan=True)
+        np.testing.assert_allclose(lazy_disk.ds["VEL"].values, eager_disk.ds["VEL"].values, atol=0.02, equal_nan=True)
+        np.testing.assert_array_equal(lazy_disk.ds["mask"].values, eager_disk.ds["mask"].values)
+    finally:
+        eager_disk.ds.close()
+        lazy_disk.ds.close()
