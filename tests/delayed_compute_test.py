@@ -134,7 +134,7 @@ class DelayedComputeTest(TestCase):
             with patch("builtins.input") as confirm, patch(
                 "frxx.io.decoders.rk.readIQ.readIQBlock", side_effect=read_selected,
             ) as read, redirect_stdout(stdout):
-                self.assertEqual(main(["-v", "--resolvevars", "iq_raw", "--source", str(source), "--dest", str(dest)]), 0)
+                self.assertEqual(main(["-v", "--resolvevars", "iq_raw", "--src", str(source), "--dest", str(dest)]), 0)
                 confirm.assert_not_called()
                 read.assert_called_once_with(path=str(root / "iq_raw.rkc"), ranges=[[0, 3]])
             self.assertEqual(filename.read_bytes(), original)
@@ -144,7 +144,7 @@ class DelayedComputeTest(TestCase):
                 self.assertIn("frxx_delayed_compute", disk.attrs)
 
             with redirect_stdout(StringIO()) as skipped:
-                self.assertEqual(main(["-v", "--resolvevars", "iq_raw", "--source", str(dest),
+                self.assertEqual(main(["-v", "--resolvevars", "iq_raw", "--src", str(dest),
                                        "--dest", str(root / "unused")]), 0)
                 self.assertIn(f"Skipping {dest / filename.name}", skipped.getvalue())
 
@@ -158,7 +158,7 @@ class DelayedComputeTest(TestCase):
             with patch("builtins.input", return_value="y"), patch(
                 "frxx.io.decoders.rk.readIQ.readIQBlock",
             ) as read, patch.object(IQ, "save", save_omitted), redirect_stdout(stdout):
-                self.assertEqual(main(["--omitvars", "iq_raw", "--source", str(dest), "-v"]), 0)
+                self.assertEqual(main(["--omitvars", "iq_raw", "--src", str(dest), "-v"]), 0)
                 read.assert_not_called()
             with xr.open_dataset(dest / filename.name, decode_times=False, decode_timedelta=False) as disk:
                 self.assertNotIn("iq_raw", disk)

@@ -15,18 +15,18 @@ _RECIPE = "frxx_delayed_compute"
 _FRXX_PATTERN = "*frxx*.nc"
 _SHARED_OPTIONS = {
 	"dest": {"flags": ("--dest",), "type": Path, "metavar": "DIR",
-			 "help": "Output directory. See the selected action for its default."},
-	"source_dir": {"flags": ("--source",), "type": Path, "metavar": "DIR",
-				   "help": "Input directory for --resolvevars or --omitvars (default: current directory)."},
+			 "help": "Output directory. See the selected action's options for its default."},
+	"source_dir": {"flags": ("--src",), "type": Path, "metavar": "DIR",
+				   "help": "Input directory for --qciq, --resolvevars, or --omitvars. See action options for defaults."},
 }
 _VAR_OPTIONS = {name: _SHARED_OPTIONS[name] for name in ("source_dir", "dest")}
 
 _DATA_PATH_OPTIONS = {
-	"IQ": {"flags": ("--iqpath",), "type": Path, "metavar": "DIR",
+	"IQ": {"flags": ("--iqsrc",), "type": Path, "metavar": "DIR",
 		   "help": "Path to frxx IQ input or a new IQ dependency directory."},
-	"moments": {"flags": ("--momentpath",), "type": Path, "metavar": "DIR",
+	"moments": {"flags": ("--momentsrc",), "type": Path, "metavar": "DIR",
 			"help": "Path to frxx moments input or a new moment dependency directory."},
-	"spectra": {"flags": ("--spectrapath",), "type": Path, "metavar": "DIR",
+	"spectra": {"flags": ("--spectrasrc",), "type": Path, "metavar": "DIR",
 			"help": "Path to frxx spectra input or a new spectra dependency directory."},
 }
 
@@ -45,6 +45,7 @@ _COMMAND_OPTIONS = {
 		**_DATA_PATH_OPTIONS,
 	},
 	"qciq": {
+		"source_dir": _SHARED_OPTIONS["source_dir"],
 		"dest": _SHARED_OPTIONS["dest"],
 		"saveqc": {"flags": ("--saveqc",), "nargs": "?", "const": Path("."), "type": Path, "metavar": "DIR",
 				   "help": "Save the QC plan JSON as case_qc.json in DIR (default: current directory)."},
@@ -353,8 +354,15 @@ def _run_qciq(parser, raw_dir, options) -> int:
 	if len(modes) > 1:
 		parser.error("--saveqc, --fromfile, and --editqc cannot be combined.")
 
-	dest = options.get("dest", Path("frxxIQ")).expanduser()
-	explicit_dir = None if raw_dir is _DEFAULT_QCIQ_DIR else raw_dir.expanduser()
+	dest = options.get("dest", Path("iq")).expanduser()
+	if raw_dir is not _DEFAULT_QCIQ_DIR and "source_dir" in options:
+		parser.error("Specify the input directory with either --qciq DIR or --src DIR, not both.")
+	if "source_dir" in options:
+		explicit_dir = options["source_dir"].expanduser()
+	elif raw_dir is not _DEFAULT_QCIQ_DIR:
+		explicit_dir = raw_dir.expanduser()
+	else:
+		explicit_dir = None
 
 	if "fromfile" in options:
 		try:
@@ -406,6 +414,14 @@ def _run_qciq(parser, raw_dir, options) -> int:
 		return 1
 
 
+_OPTION_GROUP_DEFAULTS = {
+	"fromraw": "Defaults: --dest iq",
+	"qciq": "Defaults: --src . (or JSON source_dir with --fromfile/--editqc), --dest iq",
+	"resolvevars": "Defaults: --src ., --dest same as --src",
+	"process": "Defaults: --dest iq, moments, or spectra by output format",
+}
+
+
 def _add_options(parser, options):
 	for dest, spec in options.items():
 		flags = spec["flags"]
@@ -441,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
 	commands.add_argument("-r", "--rebase", nargs="?", const=Path("."), type=Path, metavar="DIR",
 						  help="Update links in *frxx*.nc files in DIR (default: current directory).")
 	commands.add_argument("--qciq", nargs="?", const=_DEFAULT_QCIQ_DIR, type=Path, metavar="DIR",
-						  help="Plot pointing angles from frxxIQ.*.nc files in DIR (default: current directory).")
+						  help="QC pointing angles from frxxIQ.*.nc files in DIR (default: current directory).")
 	commands.add_argument("--resolvevars", nargs="+", metavar="VAR",
 						  help="Store the named deferred fields in matching frxx files.")
 	commands.add_argument("--omitvars", nargs="+", metavar="VAR",
@@ -449,9 +465,15 @@ def main(argv: list[str] | None = None) -> int:
 	for action, options in _COMMAND_OPTIONS.items():
 		options = {key: spec for key, spec in options.items()
 				   if key not in _SHARED_OPTIONS and (action != "process" or key not in _DATA_PATH_OPTIONS)}
-		if options:
-			label = "--rebase and --process input paths" if action == "rebase" else f"--{action} options"
-			_add_options(parser.add_argument_group(label), options)
+		description = _OPTION_GROUP_DEFAULTS.get(action)
+		if options or description:
+			if action == "rebase":
+				label = "--rebase and --process input paths"
+			elif action == "resolvevars":
+				label = "--resolvevars and --omitvars options"
+			else:
+				label = f"--{action} options"
+			_add_options(parser.add_argument_group(label, description=description), options)
 
 	parsed, remaining = parser.parse_known_args(argv)
 	args = vars(parsed)
@@ -525,7 +547,7 @@ def main(argv: list[str] | None = None) -> int:
 		patterns.extend(files)
 		if not patterns:
 			parser.error(f"--fromraw {decoder} requires at least one input file or glob.")
-		dest = options.get("dest", Path("frxxIQ")).expanduser()
+		dest = options.get("dest", Path("iq")).expanduser()
 		try:
 			return _from_raw(reader, patterns, dest, options.get("copyiq", False),
 							 verbose=args["verbose"], reader_kwargs=reader_kwargs)

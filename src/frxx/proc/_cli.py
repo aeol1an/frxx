@@ -16,11 +16,11 @@ from ..utils.pathUtils import globPath
 
 
 _FORMATS = {
-    "iq": (IQ, "--iqpath", "frxxIQ"),
-    "moments": (moments, "--momentpath", "cfrad.frxxM"),
-    "spectra": (spectra, "--spectrapath", "frxxS", "frxxSP"),
+    "iq": (IQ, "--iqsrc", "frxxIQ"),
+    "moments": (moments, "--momentsrc", "cfrad.frxxM"),
+    "spectra": (spectra, "--spectrasrc", "frxxS", "frxxSP"),
 }
-_OUTPUT_DIRECTORIES = {"iq": "frxxIQ", "moments": "frxxM", "spectra": "frxxS"}
+_OUTPUT_DIRECTORIES = {"iq": "iq", "moments": "moments", "spectra": "spectra"}
 
 
 class _AlgorithmArgumentParser(argparse.ArgumentParser):

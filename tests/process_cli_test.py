@@ -146,13 +146,13 @@ def test_spectra_moment_mask_requires_matching_range(tmp_path):
 
 
 @pytest.mark.parametrize(("kind", "function", "options"), [
-    ("moments", "standard.calculateDualPolPPIACF", ("--iqpath", "--iq_iq", "--out_DBZ")),
+    ("moments", "standard.calculateDualPolPPIACF", ("--iqsrc", "--iq_iq", "--out_DBZ")),
     ("spectra", "standard.calculatePPIDPSD", (
-        "--iqpath", "--momentpath", "--azSpacingDeg", "--nBootstraps",
+        "--iqsrc", "--momentsrc", "--azSpacingDeg", "--nBootstraps",
         "--includeMaskedMoments", "--includeMaskedIQ",
     )),
-    ("spectra", "fuzzyDCA.addFields", ("--spectrapath", "--filterStrength", "--out_PSDHF")),
-    ("moments", "fuzzyDCA.addFields", ("--momentpath", "--spectrapath", "--out_DCAVDIFF")),
+    ("spectra", "fuzzyDCA.addFields", ("--spectrasrc", "--filterStrength", "--out_PSDHF")),
+    ("moments", "fuzzyDCA.addFields", ("--momentsrc", "--spectrasrc", "--out_DCAVDIFF")),
 ])
 def test_process_algorithm_help(kind, function, options, capsys):
     with pytest.raises(SystemExit) as error:
@@ -166,14 +166,14 @@ def test_process_algorithm_help(kind, function, options, capsys):
     ([], "requires --out"),
     (["-o", "iq", "standard.unknown"], "No processing algorithms"),
     (["-o", "moments", "__init__.anything"], "Available functions"),
-    (["-o", "moments", "standard.calculateDualPolPPIACF"], "required: --iqpath"),
-    (["-o", "spectra", "standard.calculatePPIDPSD", "--iqpath", "iq",
-      "--momentpath", "moments", "--azSpacingDeg", "1"], "cannot be used with --momentpath"),
-    (["-o", "spectra", "fuzzyDCA.addFields", "--spectrapath", "spectra",
+    (["-o", "moments", "standard.calculateDualPolPPIACF"], "required: --iqsrc"),
+    (["-o", "spectra", "standard.calculatePPIDPSD", "--iqsrc", "iq",
+      "--momentsrc", "moments", "--azSpacingDeg", "1"], "cannot be used with --momentsrc"),
+    (["-o", "spectra", "fuzzyDCA.addFields", "--spectrasrc", "spectra",
       "--filterStrength", "bad"], "invalid float value"),
-    (["-o", "spectra", "fuzzyDCA.addFields", "--spectrapath", "spectra",
+    (["-o", "spectra", "fuzzyDCA.addFields", "--spectrasrc", "spectra",
       "--lazy"], "does not provide a saved recipe"),
-    (["-o", "spectra", "standard.calculatePPIDPSD", "--iqpath", "iq",
+    (["-o", "spectra", "standard.calculatePPIDPSD", "--iqsrc", "iq",
       "--includeMaskedIQ=true"], "ignored explicit argument"),
 ])
 def test_process_validation(args, message, capsys):
@@ -189,7 +189,7 @@ def test_process_confirms_batch_before_processing(tmp_path, monkeypatch, answer)
 
     source = _write_iq(tmp_path / "source")
     monkeypatch.chdir(tmp_path)
-    destination = tmp_path / "frxxM"
+    destination = tmp_path / "moments"
     destination.mkdir()
     jobs = [{"iq": source}, {"iq": source.with_name("second.nc")}]
     monkeypatch.setattr(_cli, "_jobs", lambda *_: iter(jobs))
@@ -211,7 +211,7 @@ def test_process_confirms_batch_before_processing(tmp_path, monkeypatch, answer)
     monkeypatch.setattr("builtins.input", confirm)
     monkeypatch.setattr(_cli, "_process_file", process)
     assert main(["-p", "-o", "moments", "standard.calculateDualPolPPIACF",
-                 "--iqpath", str(source)]) == 0
+                 "--iqsrc", str(source)]) == 0
     assert events == (["prompt", source.name, "second.nc"] if answer == "y" else ["prompt"])
 
 
@@ -224,27 +224,27 @@ def test_process_moments_and_spectra_pipeline(tmp_path, capsys):
     moments_dca_dir = tmp_path / "moments_dca"
 
     assert main(["-v", "-p", "-o", "moments", "standard.calculateDualPolPPIACF",
-                 "--iqpath", str(iq_path), "--dest", str(moments_dir),
+                 "--iqsrc", str(iq_path), "--dest", str(moments_dir),
                  "--iq_iq", "iq_compressed", "--SNRthresholddB", "-inf", "12",
                  "--out_VEL", "MYVEL", "--subtractNoiseEstimate", "false"]) == 0
     assert [line.split()[0] for line in capsys.readouterr().out.splitlines()] == [
         "Opening", "Computing", "Saving",
     ]
     assert main(["-p", "-o", "spectra", "standard.calculatePPIDPSD",
-                 "--iqpath", str(iq_path.parent), "--momentpath", str(moments_dir),
+                 "--iqsrc", str(iq_path.parent), "--momentsrc", str(moments_dir),
                  "--dest", str(spectra_dir), "--nBootstraps", "0",
                  "--iq_iq", "iq_compressed", "--out_PSDH", "MYPSD",
                  "--includeMaskedMoments", "--includeMaskedIQ"]) == 0
     assert main(["-p", "-o", "spectra", "standard.calculatePPIDPSD",
-                 "--iqpath", str(iq_path), "--azSpacingDeg", "1", "--beamOverlapDeg", "0",
+                 "--iqsrc", str(iq_path), "--azSpacingDeg", "1", "--beamOverlapDeg", "0",
                  "--dest", str(spectra_beam_dir), "--iq_iq", "iq_compressed", "--nBootstraps", "0",
                  "--SNRthresholddB", "-12.5", "-inf"]) == 0
     assert main(["-p", "-o", "spectra", "fuzzyDCA.addFields",
-                 "--spectrapath", str(spectra_dir / "frxxS.*.nc"),
+                 "--spectrasrc", str(spectra_dir / "frxxS.*.nc"),
                  "--dest", str(spectra_dca_dir), "--s_PSDH", "MYPSD",
                  "--out_PSDHF", "MYPSDHF", "--pts", "3"]) == 0
     assert main(["-p", "-o", "moments", "fuzzyDCA.addFields",
-                 "--momentpath", str(moments_dir), "--spectrapath", str(spectra_dca_dir),
+                 "--momentsrc", str(moments_dir), "--spectrasrc", str(spectra_dca_dir),
                  "--dest", str(moments_dca_dir), "--m_VEL", "MYVEL", "--s_PSDH", "MYPSD",
                  "--s_PSDHF", "MYPSDHF", "--out_DCAVDIFF", "MYDIFF"]) == 0
 

@@ -86,7 +86,7 @@ def test_custom_processor_and_decoder_round_trip(tmp_path, config, capsys):
 
         source = _write_iq(tmp_path / "input")
         assert cli.main(["--process", "--out", "iq", f"{name}.addField",
-                         "--iqpath", str(source), "--scale", "3", "--dest", str(tmp_path / "processed")]) == 0
+                         "--iqsrc", str(source), "--scale", "3", "--dest", str(tmp_path / "processed")]) == 0
         processed = frxxDataFromFile(tmp_path / "processed" / source.name)
         with processed.ds:
             np.testing.assert_allclose(processed.ds["scaled"].values, processed.ds["iq_compressed"].values * 3)

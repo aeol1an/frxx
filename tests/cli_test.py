@@ -39,13 +39,13 @@ class CLITest(TestCase):
             alias = source.with_name("alias")
             alias.symlink_to(source, target_is_directory=True)
             with patch("builtins.input", return_value="n") as confirm, patch("frxx.cli._edit_file_variables") as edit:
-                self.assertEqual(main(["--omitvars", "iq", "--source", str(source), "--dest", str(alias)]), 0)
+                self.assertEqual(main(["--omitvars", "iq", "--src", str(source), "--dest", str(alias)]), 0)
                 confirm.assert_called_once()
                 edit.assert_not_called()
             with patch("builtins.input", return_value="y") as confirm, patch(
                 "frxx.cli._edit_file_variables", return_value=True,
             ) as edit:
-                self.assertEqual(main(["--resolvevars", "iq", "--source", str(source)]), 0)
+                self.assertEqual(main(["--resolvevars", "iq", "--src", str(source)]), 0)
                 confirm.assert_called_once()
                 edit.assert_called_once_with(sample, sample, {"iq"}, materialize=True, overwrite=True, verbose=False)
 
@@ -63,17 +63,25 @@ class CLITest(TestCase):
              redirect_stdout(StringIO()):
             self.assertEqual(main(["--qciq", "inputs"]), 0)
             self.assertEqual(main(["--qciq", "inputs", "--dest", "selected"]), 0)
+            self.assertEqual(main(["--qciq", "--src", "inputs", "--dest", "selected"]), 0)
         self.assertEqual(
             [(call.args, call.kwargs) for call in viewer.run.call_args_list],
-            [((Path("inputs"),), {}), ((Path("inputs"),), {})],
+            [((Path("inputs"),), {}), ((Path("inputs"),), {}), ((Path("inputs"),), {})],
         )
         self.assertEqual(
             [(call.args, call.kwargs) for call in writer.call_args_list],
             [
-                ((plan_json, Path("frxxIQ")), {"overwrite": False}),
+                ((plan_json, Path("iq")), {"overwrite": False}),
+                ((plan_json, Path("selected")), {"overwrite": False}),
                 ((plan_json, Path("selected")), {"overwrite": False}),
             ],
         )
+
+    def test_qciq_rejects_both_positional_dir_and_source(self):
+        with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+            main(["--qciq", "inputs", "--src", "other"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("either --qciq DIR or --src DIR", stderr.getvalue())
 
     def test_qciq_cancel_skips_write(self):
         viewer = ModuleType("frxxv.qciq")
@@ -225,10 +233,10 @@ class CLITest(TestCase):
 
     def test_action_options_are_rejected_under_other_actions(self):
         cases = [
-            (["--fromraw", "rk", "scan.rkc", "--iqpath", "inputs"], "--iqpath", "--rebase or --process"),
+            (["--fromraw", "rk", "scan.rkc", "--iqsrc", "inputs"], "--iqsrc", "--rebase or --process"),
             (["--rebase", ".", "--copyiq"], "--copyiq", "--fromraw"),
             (["--dest", "out"], "--dest", "--fromraw or --qciq or --resolvevars or --omitvars or --process"),
-            (["--qciq", "--source", "inputs"], "--source", "--resolvevars or --omitvars"),
+            (["--fromraw", "rk", "scan.rkc", "--src", "inputs"], "--src", "--qciq or --resolvevars or --omitvars"),
         ]
         for args, option, owner in cases:
             with self.subTest(args=args), redirect_stderr(StringIO()) as stderr:
@@ -298,7 +306,7 @@ class CLITest(TestCase):
 
     def test_rebase_rejects_decoder_options(self):
         with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
-            main(["--rebase", ".", "--iqpath", ".", "--correctedLat", "34.5"])
+            main(["--rebase", ".", "--iqsrc", ".", "--correctedLat", "34.5"])
         self.assertEqual(error.exception.code, 2)
         self.assertIn("unrecognized arguments: --correctedLat 34.5", stderr.getvalue())
 
@@ -353,8 +361,8 @@ class CLITest(TestCase):
             stdout, stderr = StringIO(), StringIO()
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 self.assertEqual(main([
-                    "-r", str(products), "-sourcefilepath", str(raw), "--iqpath", str(iq),
-                    "--spectrapath", str(spectra),
+                    "-r", str(products), "-sourcefilepath", str(raw), "--iqsrc", str(iq),
+                    "--spectrasrc", str(spectra),
                 ]), 0)
             self.assertEqual(stdout.getvalue(), "")
             self.assertEqual(stderr.getvalue().splitlines(), [f"{filename}: missing {spectra / 'frxxSP.first.nc'}"])
@@ -375,7 +383,7 @@ class CLITest(TestCase):
             (moments / "cfrad.frxxM.first.nc").touch()
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 previous_messages = stderr.getvalue()
-                self.assertEqual(main(["-v", "--rebase", str(products), "--momentpath", str(moments)]), 0)
+                self.assertEqual(main(["-v", "--rebase", str(products), "--momentsrc", str(moments)]), 0)
                 self.assertEqual(stderr.getvalue(), previous_messages)
             with Dataset(filename) as nc:
                 args = json.loads(nc.getncattr("frxx_delayed_compute"))["computations"][0]["kwargs"]
