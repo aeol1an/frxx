@@ -59,8 +59,8 @@ _COMMAND_OPTIONS = {
 	"resolvevars": _VAR_OPTIONS,
 	"omitvars": _VAR_OPTIONS,
 	"process": {
-		"out": {"flags": ("-o", "--out"), "nargs": 2, "metavar": ("FORMAT", "FUNCTION"),
-				"help": "Select iq, spectra, or moments and a module.function."},
+		"out": {"flags": ("-o", "--out"), "nargs": "+", "metavar": "FORMAT_OR_FUNCTION",
+				"help": "Use -o FORMAT to list processors, or -o FORMAT FUNCTION to select one."},
 		"dest": _SHARED_OPTIONS["dest"],
 		**_DATA_PATH_OPTIONS,
 	},
@@ -513,6 +513,13 @@ def main(argv: list[str] | None = None) -> int:
 			if len(process_args) != 2:
 				parser.error("--process accepts FORMAT and FUNCTION.")
 			selection = process_args
+		elif selection is not None:
+			if len(selection) == 1:
+				if options or remaining:
+					parser.error("--process --out FORMAT lists processors and takes no other arguments.")
+				return list_processors(parser, selection[0])
+			if len(selection) != 2:
+				parser.error("--out accepts FORMAT or FORMAT FUNCTION.")
 		algorithm_args = [
 			f"{active_options[key]['flags'][-1]}={value}" for key, value in options.items()
 		]

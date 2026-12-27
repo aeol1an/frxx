@@ -145,6 +145,16 @@ def test_spectra_moment_mask_requires_matching_range(tmp_path):
         np.testing.assert_array_equal(result.rm, iq.rm)
 
 
+@pytest.mark.parametrize("argv", [
+    ["-p", "moments"],
+    ["-p", "-o", "moments"],
+])
+def test_process_lists_format_processors(argv, capsys):
+    assert main(argv) == 0
+    output = capsys.readouterr().out
+    assert "standard.calculateDualPolPPIACF" in output
+
+
 @pytest.mark.parametrize(("kind", "function", "options"), [
     ("moments", "standard.calculateDualPolPPIACF", ("--iqsrc", "--iq_iq", "--out_DBZ")),
     ("spectra", "standard.calculatePPIDPSD", (
