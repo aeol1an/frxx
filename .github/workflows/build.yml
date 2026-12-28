@@ -160,6 +160,7 @@ jobs:
 
   windows:
     name: Windows (win-amd64)
+    needs: mpl-smoke
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -189,6 +190,7 @@ jobs:
 
   macos:
     name: macOS (arm64 + x86_64)
+    needs: mpl-smoke
     runs-on: macos-15
     timeout-minutes: 60
     env:
