@@ -1,11 +1,4 @@
-from ...core import IQ, moments, spectra
-from ...core.frxxData import _FILL_VALUES
-from ...masks import DATA_BITS, SNRH_THRESHOLD, SNRV_THRESHOLD, flag_where, hidden
-
-from ...utils import findPulseBoundaries
-from ...utils import stringUtils as su
-from .. import algs
-
+from pathlib import Path
 from typing import Tuple, cast
 
 import numpy as np
@@ -17,6 +10,15 @@ import operator
 import warnings
 
 import threading
+
+from ...core import IQ, moments, spectra
+from ...core.frxxData import _FILL_VALUES
+from ...io import DelayedCompute
+from ...masks import DATA_BITS, SNRH_THRESHOLD, SNRV_THRESHOLD, flag_where, hidden
+
+from ...utils import findPulseBoundaries
+from ...utils import stringUtils as su
+from .. import algs
 
 # Upper limit on concurrent CUDA SDFT rays. Actual concurrency starts at one
 # and adapts to measured peak VRAM usage. FFT bootstrapping and MPS stay exclusive.
@@ -101,16 +103,12 @@ def processRays(
 	SNRHThreshold = -np.inf, SNRVThreshold = -np.inf,
 	*, iq_mask=None, moment_mask=None, includeMaskedIQ=False,
 ):
+	pulseBoundaries = np.asarray(pulseBoundaries, dtype=np.int64)
+	if iq_mask is not None and getattr(iq_mask, "ndim", 0) == 3:
+		iq_mask = iq_mask[0] | iq_mask[1]
 	naz = len(pulseBoundaries)
 	nr = iqh.shape[0]
 	iranges = np.array([0, nr - 1], dtype=np.int64)
-	nf = [NFT] * naz if NFT > 1 else [
-		algs.res.subsetIQcpp(
-			iqh, az, naz, azIncreasing, 
-			pulseBoundaries, iranges, swathPulses, 
-			K, KOffset, avgStrat, shapeOnly=True
-		)[2] for az in range(naz)
-	]
 
 	call_count = 0
 	
@@ -121,16 +119,26 @@ def processRays(
 		#iqh, iqv = d.compute(*iq, scheduler='synchronous') #type: ignore
 		return _processRay(iqh, iqv, *args)
 
-	rays = [
-		d.delayed(_processRay_precompute)( #type: ignore
-			iqh, iqv, pulseBoundaries, azIncreasing,
-			az, naz, iranges, window,
-			swathPulses, nBootstraps, K, KOffset, avgStrat, nf[az],
-			noisehDB, noisevDB, SNRHThreshold, SNRVThreshold,
-			iq_mask, moment_mask[az] if moment_mask is not None else None, includeMaskedIQ,
+	nf = []
+	rays = []
+	for az in range(naz):
+		_, ray_pulses, p_start, p_stop, az_min, az_max = algs.res.subsetIQcpp(
+			iqh, az, naz, azIncreasing, pulseBoundaries, iranges,
+			swathPulses, K, KOffset, avgStrat, shapeOnly=True,
 		)
-		for az in range(naz)
-	]
+		ray_nf = NFT if NFT > 1 else ray_pulses
+		nf.append(ray_nf)
+		local_pb = np.ascontiguousarray(pulseBoundaries[az_min:az_max + 1] - p_start, dtype=np.int64)
+		rays.append(
+			d.delayed(_processRay_precompute)( #type: ignore
+				iqh[:, p_start:p_stop], iqv[:, p_start:p_stop], local_pb, azIncreasing,
+				az - az_min, az_max - az_min + 1, iranges, window,
+				swathPulses, nBootstraps, K, KOffset, avgStrat, ray_nf,
+				noisehDB, noisevDB, SNRHThreshold, SNRVThreshold,
+				iq_mask[:, p_start:p_stop] if iq_mask is not None else None,
+				moment_mask[az] if moment_mask is not None else None, includeMaskedIQ,
+			)
+		)
 
 	results = []
 	for product in range(5):
@@ -146,6 +154,9 @@ def processRays(
 		results.append(chunks)
 
 	return tuple(results)
+
+
+processRays._frxx_dask_graph = True  # type: ignore[attr-defined]
 
 
 
@@ -253,7 +264,9 @@ def calculatePPIDPSD(
 	bs = cast(Tuple[float, float], bs)
 	azIncreasing = np.mean(np.sign(np.diff(az))) > 0
 	k, a = algs.res._subsetIQStrToInt(KOffset, avgStrat)
-	iqh, iqv = iq.getIQ(iq_iq, pol=0), iq.getIQ(iq_iq, pol=1)
+	pulses_slice = slice(None) if delayed else None
+	iqh = iq.getIQ(iq_iq, pol=0, pulses=pulses_slice)
+	iqv = iq.getIQ(iq_iq, pol=1, pulses=pulses_slice)
 	iq_mask = iq.mask
 	if iq_mask is not None and iq_mask.ndim == 3:
 		iq_mask = iq_mask[0] | iq_mask[1]
@@ -327,6 +340,40 @@ def calculatePPIDPSD(
 			"units": "unitless",
 		}
 	)
+
+	source = iq.ds.encoding.get("source")
+	m_source = (
+		m.ds.encoding.get("source")
+		if (m is not None and not includeMaskedMoments and "mask" in m.ds)
+		else None
+	)
+	if source and (moment_mask is None or m_source):
+		iq_path = Path(source).resolve()
+		recipe = DelayedCompute()
+		recipe_kwargs = {
+			"iqh": recipe.dependency(iq_path, "IQ", iq_iq, pol=0),
+			"iqv": recipe.dependency(iq_path, "IQ", iq_iq, pol=1),
+			"pulseBoundaries": pulseBoundaries,
+			"azIncreasing": bool(azIncreasing),
+			"window": int(w),
+			"swathPulses": int(swathPulses),
+			"nBootstraps": int(nBootstraps),
+			"K": int(K),
+			"KOffset": int(k),
+			"avgStrat": int(a),
+			"NFT": int(NFT),
+			"noisehDB": float(iq.N0H),
+			"noisevDB": float(iq.N0V),
+			"SNRHThreshold": float(SNRthresholddB[0]),
+			"SNRVThreshold": float(SNRthresholddB[1]),
+			"includeMaskedIQ": bool(includeMaskedIQ),
+		}
+		if iq.mask is not None:
+			recipe_kwargs["iq_mask"] = recipe.dependency(iq_path, "IQ", "mask")
+		if moment_mask is not None and m_source:
+			recipe_kwargs["moment_mask"] = recipe.dependency(Path(m_source).resolve(), "moments", "mask")
+		recipe.addComputation(processRays, [out_PSDH, out_PSDV, out_sZDR, out_sRHOHV, "mask"], recipe_kwargs)
+		s.setDelayedCompute(recipe)
 
 	if not delayed:
 		s.load()

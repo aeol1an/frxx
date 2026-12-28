@@ -1,24 +1,72 @@
 from __future__ import annotations
-from typing import List, Callable, Any, Sequence
-from contextlib import ExitStack
 
-import operator
+from dataclasses import dataclass
+import json
+import os
 from pathlib import Path
+import threading
+from typing import Any, Callable, List
+import weakref
 
-import dask
+import numpy as np
 import xarray as xr
 
-import json
-
-from ..core import IQ, moments, spectra
+from ..core.fdIQ import IQ
+from ..core.fdMoments import moments
+from ..core.fdSpectra import spectra
 from ..core.frxxData import _apply_mask, _json_metadata, _recipe_manifest, _restore_number
 from ..utils import pathUtils as pu
 from ..utils import stringUtils as su
 
 supportedInputs = ["rk"]
 
-def frxxDataFromFile(filename: str | Path, *, chunked: bool = True) -> IQ | moments | spectra:
-	ds = xr.open_dataset(filename, decode_times=False, decode_timedelta=False, chunks={} if chunked else None)
+
+@dataclass
+class _OpenFileEntry:
+	ds: xr.Dataset
+	close: Callable[[], None]
+	refcount: int = 1
+
+
+_OPEN_FILES: dict[tuple[Path, int, int], _OpenFileEntry] = {}
+_OPEN_LOCK = threading.RLock()
+
+
+def _open_shared_dataset(filename: str | Path) -> tuple[xr.Dataset, Callable[[], None]]:
+	resolved = Path(filename).resolve()
+	st = os.stat(resolved)
+	key = (resolved, st.st_dev, st.st_ino)
+	with _OPEN_LOCK:
+		entry = _OPEN_FILES.get(key)
+		if entry is None:
+			raw_ds = xr.open_dataset(
+				resolved, decode_times=False, decode_timedelta=False, chunks={}
+			)
+			entry = _OpenFileEntry(ds=raw_ds, close=raw_ds.close, refcount=1)
+			_OPEN_FILES[key] = entry
+		else:
+			entry.refcount += 1
+		view = entry.ds.copy(deep=False)
+
+	closed = False
+
+	def release():
+		nonlocal closed
+		with _OPEN_LOCK:
+			if closed:
+				return
+			closed = True
+			entry.refcount -= 1
+			if entry.refcount == 0:
+				if _OPEN_FILES.get(key) is entry:
+					del _OPEN_FILES[key]
+				entry.close()
+
+	return view, release
+
+
+def frxxDataFromFile(filename: str | Path) -> IQ | moments | spectra:
+	ds, release = _open_shared_dataset(filename)
 	try:
 		if "frxx_data_type" not in ds.attrs:
 			raise AttributeError("Netcdf file not created by frxx.")
@@ -28,18 +76,32 @@ def frxxDataFromFile(filename: str | Path, *, chunked: bool = True) -> IQ | mome
 			raise ValueError(f"Unknown frxx_data_type: {data_type}")
 		data = constructors[data_type](ds)
 	except Exception:
-		ds.close()
+		for closer in ds.encoding.pop("_frxx_dep_closers", ()):
+			closer()
+		release()
 		raise
-	data.ds.set_close(ds.close)
+
+	dep_closers = data.ds.encoding.pop("_frxx_dep_closers", ())
+
+	def close_all():
+		try:
+			for closer in dep_closers:
+				closer()
+		finally:
+			release()
+
+	data.ds.set_close(close_all)
+	weakref.finalize(data.ds, close_all)
 	return data
 
 
 _DEPENDENCY_KEYS = {"frxx_data_type", "path", "field"}
+_OPTIONAL_DEPENDENCY_KEYS = {"pol", "shape", "dtype"}
 _FILE_TYPES = {"IQ", "moments", "spectra"}
 
 
 def _is_dependency(arg: Any) -> bool:
-	return isinstance(arg, dict) and _DEPENDENCY_KEYS <= arg.keys() <= (_DEPENDENCY_KEYS | {"pol"})
+	return isinstance(arg, dict) and _DEPENDENCY_KEYS <= arg.keys() <= (_DEPENDENCY_KEYS | _OPTIONAL_DEPENDENCY_KEYS)
 
 
 def _map_path_json(value: Any, transform: Callable[[dict], Any]) -> Any:
@@ -53,9 +115,7 @@ def _map_path_json(value: Any, transform: Callable[[dict], Any]) -> Any:
 
 
 class _Computation:
-	def __init__(self, *, function: str, return_variables: List[str], kwargs: dict, scope: str = "ray"):
-		if scope not in {"ray", "file"}:
-			raise ValueError("Computation scope must be ray or file.")
+	def __init__(self, *, function: str, return_variables: List[str], kwargs: dict, **_ignored):
 		if not isinstance(function, str) or not function or "<locals>" in function or function.endswith(".<lambda>"):
 			raise ValueError("A delayed computation needs an importable function.")
 		if not return_variables or any(not isinstance(name, str) or not name for name in return_variables):
@@ -65,13 +125,8 @@ class _Computation:
 		if not isinstance(kwargs, dict):
 			raise ValueError("Computation kwargs must be a dictionary.")
 		self.function = function
-		self.scope = scope
 		self.retVars = list(return_variables)
 		self.kwargs = dict(kwargs)
-
-	def computeRay(self, resolve: Callable[[str, Any], Any]) -> dict:
-		values = dask.compute(*(resolve(key, value) for key, value in self.kwargs.items()), scheduler="synchronous")
-		return self.call(dict(zip(self.kwargs, values)))
 
 	def call(self, kwargs: dict) -> dict:
 		result = su.strToFunc(self.function)(**kwargs)
@@ -87,14 +142,14 @@ class _Computation:
 class DelayedCompute:
 	"""An explicit set of computations stored as JSON in an frxx file header.
 
-	Open metadata without executing it, and call computeRay only for trusted recipes.
+	Constructs lazy Dask arrays on an opened Dataset; actual execution is
+	controlled by the dataset (`load()`, `loadRay()`, or indexing).
 	Relative dependencies are anchored to the directory of filePath.
 	"""
 
 	def __init__(self, delayedComputeJson: str | None = None, *, filePath: str | Path | None = None):
 		self.filePath = Path(filePath).resolve() if filePath is not None else None
 		self.computations: List[_Computation] = []
-		self._ray_count: int | None = None
 		if delayedComputeJson:
 			self._readComputations(json.loads(delayedComputeJson, object_hook=_restore_number))
 
@@ -112,15 +167,24 @@ class DelayedCompute:
 			raise ValueError(f"Duplicate delayed outputs: {duplicates}")
 		self.computations.append(computation)
 
-	def addComputation(self, fn: Callable | str, returnVariables: List[str], kwargs: dict | None = None,
-					   *, scope: str = "ray"):
-		"""Register an importable function with ray or file scope."""
+	def addComputation(self, fn: Callable | str, returnVariables: List[str], kwargs: dict | None = None):
+		"""Register an importable function producing the named return variables."""
 		self._add(_Computation(
 			function=fn if isinstance(fn, str) else su.funcToStr(fn),
-			return_variables=returnVariables, kwargs={} if kwargs is None else kwargs, scope=scope,
+			return_variables=returnVariables,
+			kwargs={} if kwargs is None else kwargs,
 		))
 
-	def dependency(self, path: str | Path | dict, dtype: str, field: str, *, pol: int | None = None) -> dict:
+	def dependency(
+		self,
+		path: str | Path | dict,
+		dtype: str,
+		field: str,
+		*,
+		pol: int | None = None,
+		shape: tuple[int, ...] | None = None,
+		array_dtype: Any = None,
+	) -> dict:
 		"""Describe an input field, relative to the declaring file.
 
 		An IQ dependency may select one polarization with pol=0 or pol=1.
@@ -129,12 +193,20 @@ class DelayedCompute:
 		if dtype not in _FILE_TYPES:
 			raise ValueError(f"Unknown dependency type: {dtype}")
 		if not isinstance(field, str) or not field:
-			raise ValueError("A ray dependency needs a named field.")
-		ref = {"frxx_data_type": dtype, "path": dict(path) if isinstance(path, dict) else Path(path).as_posix(), "field": field}
+			raise ValueError("A dependency needs a named field.")
+		ref: dict[str, Any] = {
+			"frxx_data_type": dtype,
+			"path": dict(path) if isinstance(path, dict) else Path(path).as_posix(),
+			"field": field,
+		}
 		if pol is not None:
 			if dtype != "IQ" or pol not in (0, 1):
 				raise ValueError("pol must be 0 or 1 and can only be set for IQ dependencies.")
 			ref["pol"] = pol
+		if shape is not None:
+			ref["shape"] = [int(dim) for dim in shape]
+		if array_dtype is not None:
+			ref["dtype"] = np.dtype(array_dtype).str
 		return ref
 
 	@classmethod
@@ -143,7 +215,6 @@ class DelayedCompute:
 		with xr.open_dataset(filename, decode_times=False, decode_timedelta=False) as ds:
 			recipe = cls(filePath=filename)
 			recipe._readComputations(_recipe_manifest(ds))
-			recipe._ray_count = ds.sizes.get("time")
 		return recipe
 
 	def _resolve_path(self, value: str | Path | dict) -> Path:
@@ -152,7 +223,7 @@ class DelayedCompute:
 			raise ValueError("A declaring file path is required to resolve relative dependencies.")
 		return pu.resolveFilePath(path, self.filePath)
 
-	def _encode_argument(self, key, value, scope, target):
+	def _encode_argument(self, key, value, target):
 		if target is None:
 			return value
 		owner = self.filePath or target
@@ -163,12 +234,12 @@ class DelayedCompute:
 			encoded = pu.rebasePathJson(path, owner, target)
 			relative = pu.jsonToPath(encoded)
 			return {**value, "path": encoded if relative.is_absolute() else relative.as_posix()}
-		if scope == "file" and key == "path" and isinstance(value, (str, Path)):
+		if key == "path" and isinstance(value, (str, Path)):
 			return pu.rebaseFilePath(value, owner, target).as_posix()
 		return _map_path_json(value, lambda path: pu.rebasePathJson(path, owner, target))
 
-	def _resolve_argument(self, key, value, scope):
-		if scope == "file" and key == "path" and isinstance(value, (str, Path)):
+	def _resolve_argument(self, key, value):
+		if key == "path" and isinstance(value, (str, Path)):
 			return str(self._resolve_path(value))
 		return _map_path_json(value, lambda path: (
 			path if pu.jsonToPath(path).is_absolute()
@@ -178,10 +249,9 @@ class DelayedCompute:
 	def _manifest(self, target: Path | None) -> dict:
 		return {"computations": [
 			{
-				"scope": computation.scope,
 				"function": computation.function,
 				"return_variables": computation.retVars,
-				"kwargs": {name: self._encode_argument(name, arg, computation.scope, target)
+				"kwargs": {name: self._encode_argument(name, arg, target)
 						   for name, arg in computation.kwargs.items()},
 			}
 			for computation in self.computations
@@ -193,89 +263,25 @@ class DelayedCompute:
 		return json.dumps(_json_metadata(self._manifest(target)), indent=2, allow_nan=False)
 
 	@staticmethod
-	def readRay(source: xr.Dataset, owner: xr.Dataset | None, arg: dict, index: int | None):
+	def readField(source: xr.Dataset, arg: dict):
+		"""Extract the field described by *arg* from an opened xarray Dataset."""
 		dtype = arg["frxx_data_type"]
 		if source.attrs["frxx_data_type"] != dtype:
 			raise ValueError(f"Expected {dtype}, found {source.attrs['frxx_data_type']}.")
 		field = arg["field"]
 		if not isinstance(field, str) or not field:
-			raise ValueError("A ray dependency needs a named field.")
+			raise ValueError("A dependency needs a named field.")
 		masked = field not in source and field.startswith("m_")
 		name = field.removeprefix("m_") if masked else field
 		pol = arg.get("pol")
 		if dtype == "IQ":
-			if index is None:
-				if name == "mask":
-					field = source[name] if pol is None else source[name].isel(pol=pol, missing_dims="ignore")
-					return field.data
-				return IQ._getIQ(source, name, pol=pol, masked=masked, pulses=slice(None))
-			if owner is None:
-				raise ValueError("IQ ray dependencies require a declaring dataset.")
-			if "pulse_boundaries" in owner:
-				start, end = owner["pulse_boundaries"].isel(time=index).values
-				start, stop = int(start), int(end) + 1
-			elif owner.attrs.get("frxx_data_type") == "IQ":
-				start = index if index >= 0 else owner.sizes["time"] + index
-				stop = start + 1
-			else:
-				raise ValueError("IQ ray dependencies require pulse_boundaries on the declaring product.")
-			if not 0 <= start < stop <= source.sizes["time"]:
-				raise IndexError(f"IQ pulse bounds [{start}, {stop}) are outside the source file.")
-			pulses = slice(start, stop)
 			if name == "mask":
-				field = source[name].isel(time=pulses)
-				if pol is not None:
-					field = field.isel(pol=pol, missing_dims="ignore")
-				return field.data
-			return IQ._getIQ(source, name, pol=pol, masked=masked, pulses=pulses)
+				var = source[name] if pol is None else source[name].isel(pol=pol, missing_dims="ignore")
+				return var.data
+			return IQ._getIQ(source, name, pol=pol, masked=masked, pulses=slice(None))
 		if pol is not None:
 			raise ValueError("pol can only be set for IQ dependencies.")
-		if index is None:
-			indexer = {}
-		elif dtype == "spectra":
-			start, end = source["spectra_boundaries"].isel(time=index).values
-			indexer = {"velocity": slice(start, end + 1)}
-		else:
-			indexer = {"time": index}
-		ray = source[name].isel(indexer).data
+		data = source[name].data
 		if masked:
-			flags = source["mask"].isel(indexer).data
-			return _apply_mask(ray, flags)
-		return ray
-
-	def computeRay(self, index: int, fields: Sequence[str] | None = None) -> dict:
-		"""Compute selected products for one ray using only its input data."""
-		index = operator.index(index)
-		if self._ray_count is not None and not -self._ray_count <= index < self._ray_count:
-			raise IndexError("Ray index out of range for the declaring file.")
-		ray_fields = {name for comp in self.computations if comp.scope == "ray" for name in comp.retVars}
-		selected = ray_fields if fields is None else set(fields)
-		unknown = selected.difference(ray_fields)
-		if unknown:
-			raise ValueError(f"Unknown delayed outputs: {sorted(unknown)}")
-		with ExitStack() as stack:
-			files = {}
-			owner = None
-
-			def resolve(key, arg):
-				nonlocal owner
-				if not _is_dependency(arg):
-					return self._resolve_argument(key, arg, "ray")
-				path = self._resolve_path(arg["path"])
-				if path not in files:
-					files[path] = frxxDataFromFile(path, chunked=False)
-					stack.callback(files[path].ds.close)
-				if owner is None and arg["frxx_data_type"] == "IQ":
-					if self.filePath is None:
-						raise ValueError("A declaring file path is required for IQ ray dependencies.")
-					owner = stack.enter_context(xr.open_dataset(
-						self.filePath, decode_times=False, decode_timedelta=False,
-					))
-				return self.readRay(files[path].ds, owner, arg, index)
-
-			results = {}
-			for computation in self.computations:
-				if selected.intersection(computation.retVars):
-					outputs = computation.computeRay(resolve)
-					results.update((name, value) for name, value in outputs.items() if name in selected)
-			return results
+			return _apply_mask(data, source["mask"].data)
+		return data

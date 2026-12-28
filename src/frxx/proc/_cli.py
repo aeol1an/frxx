@@ -145,11 +145,12 @@ def _output_path(kind, paths, inputs, dest):
     return dest / f"{_FORMATS[kind][2]}.{suffix}"
 
 
-def _process_file(function, kind, paths, inputs, kwargs, output, verbose, overwrite, recipe_builder=None):
+def _process_file(function, kind, paths, inputs, kwargs, output, verbose, overwrite, lazy=False):
     from ..core.frxxData import _recipe_manifest
 
     with ExitStack() as stack, dask.config.set(scheduler="synchronous"):
         data = {}
+        pre_backed = {}
         for name, path in paths.items():
             if verbose:
                 print(f"Opening {path}", flush=True)
@@ -158,22 +159,14 @@ def _process_file(function, kind, paths, inputs, kwargs, output, verbose, overwr
             if not isinstance(item, _FORMATS[inputs[name]][0]):
                 raise ValueError(f"{path} does not contain frxx {inputs[name]}.")
             data[name] = item
+            pre_backed[name] = {
+                var for job in _recipe_manifest(item.ds)["computations"] for var in job["return_variables"]
+            }
 
-        omit = set()
-        if recipe_builder is None:
-            if verbose:
-                print(f"Computing {function.__module__}.{function.__name__} for {output.name}", flush=True)
-            result = function(**data, **kwargs)
-        else:
-            if verbose:
-                print(f"Preparing recipe for {output.name}", flush=True)
-            result = function(**data, **kwargs)
-            fields = recipe_builder(result, **data, **kwargs)
-            omit.update(fields)
-            for name, item in data.items():
-                if item is result or (result is None and inputs[name] == kind):
-                    omit.update(item.ds.encoding.get("_frxx_omitted_fields", ()))
-                    break
+        if verbose:
+            verb = "Preparing recipe for" if lazy else f"Computing {function.__module__}.{function.__name__} for"
+            print(f"{verb} {output.name}", flush=True)
+        result = function(**data, **kwargs)
         output_type = _FORMATS[kind][0]
         if result is None:
             result = next((item for item in data.values() if isinstance(item, output_type)), None)
@@ -185,11 +178,17 @@ def _process_file(function, kind, paths, inputs, kwargs, output, verbose, overwr
             raise ValueError(f"Processor produced {result.constructFilename()!r}, expected {output.name!r}.")
         if output.is_symlink() or (output.exists() and not output.is_file()):
             raise ValueError(f"Refusing to replace a non-regular output: {output}")
-        if recipe_builder is not None:
+        omit = set()
+        if lazy:
             recipes = _recipe_manifest(result.ds)["computations"]
             backed = {name for job in recipes for name in job["return_variables"]}
-            if not fields or not omit <= backed or not omit <= set(result.ds.variables):
-                raise ValueError("Recipe-only output requires a saved recipe for every omitted field.")
+            in_place = next((name for name, item in data.items() if item is result), None)
+            new_backed = backed - pre_backed[in_place] if in_place is not None else backed
+            if not new_backed or not new_backed <= set(result.ds.variables):
+                raise ValueError(f"{function.__name__} does not provide a saved recipe for --lazy.")
+            omit.update(new_backed)
+            if in_place is not None:
+                omit.update(result.ds.encoding.get("_frxx_omitted_fields", ()))
         if verbose:
             print(f"Saving {output.resolve()}", flush=True)
         result.save(output, omit=sorted(omit), overwrite=overwrite)
@@ -261,13 +260,10 @@ def run(parent, selection, argv):
     except (ImportError, OSError, AttributeError, NameError, TypeError, ValueError, argparse.ArgumentError) as error:
         parent.error(str(error))
     options = vars(parser.parse_args(argv))
-    recipe_builder = None
+    lazy = False
     if "lazy" in options:
-        options["delayed"] = options.pop("lazy")
-        if options["delayed"]:
-            recipe_builder = getattr(module, "CLI_RECIPE_BUILDERS", {}).get(functions[name].rsplit(".", 1)[-1])
-            if recipe_builder is None:
-                parser.error(f"{name} does not provide a saved recipe for --lazy.")
+        lazy = options.pop("lazy")
+        options["delayed"] = lazy
     if alternatives:
         dataset, beam = alternatives
         if options[dataset] is not None:
@@ -305,7 +301,7 @@ def run(parent, selection, argv):
     failed = False
     for output, job in jobs.items():
         try:
-            _process_file(function, kind, job, inputs, kwargs, output, verbose, output in existing, recipe_builder)
+            _process_file(function, kind, job, inputs, kwargs, output, verbose, output in existing, lazy)
         except (OSError, ValueError, TypeError, RuntimeError, KeyError, IndexError, AttributeError) as error:
             source = ", ".join(str(path) for path in job.values())
             print(f"{source}: {error}", file=sys.stderr)

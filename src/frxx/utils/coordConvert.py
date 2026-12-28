@@ -59,27 +59,35 @@ def getElevations(
     return elevations
         
 
-def beamHeightWithRadarHeight(rKm, az, el, radarHtM, radarLat, radarLon) -> NDArray:
-    radarLocEl = getElevations(np.array([radarLat]), np.array([radarLon]))
-    
+def beamHeightWithRadarHeight(
+    rKm, az, el, radarHtM, radarLat, radarLon, useTopo: bool = True,
+) -> NDArray:
     theta_e = np.deg2rad(el)
+    r = rKm.astype(np.float64) * 1000.0
+
+    if not useTopo:
+        R = (6370997.0 * 4.0 / 3.0) + radarHtM
+        z = (r**2 + R**2 + 2.0 * r * R * np.sin(theta_e)) ** 0.5 - R
+        return z + radarHtM
+
+    radarLocEl = getElevations(np.array([radarLat]), np.array([radarLon]))
+
     theta_a = np.deg2rad(az)
     R = (6370997.0 * 4.0 / 3.0) + radarLocEl[0] + radarHtM
-    r = rKm.astype(np.float64) * 1000.0
 
     z = (r**2 + R**2 + 2.0 * r * R * np.sin(theta_e)) ** 0.5 - R
     s = R * np.arcsin(r * np.cos(theta_e) / (R + z))  # arc length in m.
     x = s * np.sin(theta_a)
     y = s * np.cos(theta_a)
-    
+
     lons, lats = cartesian_to_geographic_aeqd(
-        x, y, 
-        radarLon, radarLat, 
-        6370997.0+radarLocEl[0]+radarHtM
+        x, y,
+        radarLon, radarLat,
+        6370997.0 + radarLocEl[0] + radarHtM,
     )
-    
+
     elArray = getElevations(lats, lons)
-    
+
     return z + (radarLocEl - elArray) + radarHtM
     
 

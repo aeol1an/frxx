@@ -18,13 +18,19 @@ from frxx.io import DelayedCompute, frxxDataFromFile
 from frxx.utils.pathUtils import jsonToPath, pathToJson, rebasePathJson, resolveFilePath
 
 
-def _plus_and_minus(a, b):
-    average = a.real.mean(axis=-1)
+def _plus_and_minus(a, b, boundaries=((0, 0), (1, 2), (3, 3))):
+    arr = np.asarray(a)
+    if arr.ndim == 3:
+        arr = arr[0]
+    average = np.stack([arr[:, s:e + 1].real.mean(axis=-1) for s, e in boundaries], axis=0)
     return average + b, average - b
 
 
-def _real_mean(a):
-    return a.real.mean(axis=-1)
+def _real_mean(a, boundaries=((0, 0), (1, 2), (3, 3))):
+    arr = np.asarray(a)
+    if arr.ndim == 3:
+        arr = arr[0]
+    return np.stack([arr[:, s:e + 1].real.mean(axis=-1) for s, e in boundaries], axis=0)
 
 
 def _set_metadata(data, count):
@@ -119,7 +125,7 @@ class DelayedComputeTest(TestCase):
                 iq.addDataField(field, samples, {}, {})
                 recipe.addComputation(
                     "frxx.io.decoders.rk.readIQ.readIQBlock", [field],
-                    {"path": str(root / f"{field}.rkc"), "ranges": [[0, 3]]}, scope="file",
+                    {"path": str(root / f"{field}.rkc"), "ranges": [[0, 3]]},
                 )
             iq.setDelayedCompute(recipe)
             iq.save(filename, omit=["iq_raw", "other_iq"])
@@ -178,7 +184,7 @@ class DelayedComputeTest(TestCase):
             })
             recipe.addComputation("frxx.io.decoders.rk.readIQ.readIQBlock", ["iq"], {
                 "path": "../iq/input.nc", "ranges": [[0, 3]],
-            }, scope="file")
+            })
             ray, file = json.loads(recipe.toJson(filePath=target))["computations"]
             relative = jsonToPath(rebasePathJson(path, owner, target)).as_posix()
             self.assertEqual(ray["kwargs"]["a"]["path"], relative)
@@ -199,7 +205,7 @@ class DelayedComputeTest(TestCase):
             recipe = DelayedCompute(filePath=full)
             recipe.addComputation(
                 "frxx.io.decoders.rk.readIQ.readIQBlock", ["iq_raw"],
-                {"path": raw["file"], "ranges": raw["idx"]}, scope="file",
+                {"path": raw["file"], "ranges": raw["idx"]},
             )
             iq.setDelayedCompute(recipe)
             iq.save(header, omit=["iq_raw"])
@@ -247,7 +253,6 @@ class DelayedComputeTest(TestCase):
             recipe.addComputation(
                 "frxx.io.decoders.rk.readIQ.readIQBlock", ["iq_raw"],
                 {"path": str(root / "original.rkc"), "ranges": [[0, 3]], "verbose": False},
-                scope="file",
             )
             iq.setDelayedCompute(recipe)
             calls = []
@@ -263,7 +268,7 @@ class DelayedComputeTest(TestCase):
                 with xr.open_dataset(header) as disk:
                     self.assertNotIn("iq_raw", disk)
                     manifest = json.loads(disk.attrs["frxx_delayed_compute"])
-                    self.assertEqual(manifest["computations"][0]["scope"], "file")
+                    self.assertEqual(len(manifest["computations"]), 1)
 
                 recipe = DelayedCompute(filePath=product)
                 recipe.addComputation(_real_mean, ["mean"], {
@@ -305,7 +310,6 @@ class DelayedComputeTest(TestCase):
             with xr.open_dataset(product) as disk:
                 metadata = json.loads(disk.attrs["frxx_delayed_compute"])
                 computation = metadata["computations"][0]
-                self.assertEqual(computation["scope"], "ray")
                 self.assertEqual(computation["kwargs"]["a"]["path"], "../signals/sweep.nc")
                 self.assertNotIn("plus", disk)
                 self.assertIn("minus", disk)
@@ -380,3 +384,41 @@ class DelayedComputeTest(TestCase):
                 self.assertEqual(Path(error.exception.filename), (root / "signals" / "missing.nc").resolve())
             finally:
                 reopened.ds.close()
+
+    def test_shared_file_registry_refcounts_and_dependency_cleanup(self):
+        from frxx.io import caseManager
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            iq_path = root / "sweep.nc"
+            product_path = root / "product.nc"
+            _write_iq(iq_path)
+
+            a = frxxDataFromFile(iq_path)
+            b = frxxDataFromFile(iq_path)
+            key = next(k for k in caseManager._OPEN_FILES if k[0] == iq_path.resolve())
+            self.assertEqual(caseManager._OPEN_FILES[key].refcount, 2)
+
+            a.close()
+            a.close()  # idempotent
+            self.assertEqual(caseManager._OPEN_FILES[key].refcount, 1)
+
+            with frxxDataFromFile(iq_path) as c:
+                self.assertEqual(caseManager._OPEN_FILES[key].refcount, 2)
+            self.assertEqual(caseManager._OPEN_FILES[key].refcount, 1)
+
+            recipe = DelayedCompute(filePath=product_path)
+            recipe.addComputation(_real_mean, ["mean"], {
+                "a": recipe.dependency(iq_path, "IQ", "iq_raw", pol=0),
+            })
+            prod = _product("mean")
+            prod.setDelayedCompute(recipe)
+            prod.save(product_path, omit=["mean"])
+            prod.ds.close()
+
+            reopened = frxxDataFromFile(product_path)
+            self.assertEqual(caseManager._OPEN_FILES[key].refcount, 2)
+            b.ds.close()
+            self.assertEqual(caseManager._OPEN_FILES[key].refcount, 1)
+            reopened.ds.close()
+            self.assertNotIn(key, caseManager._OPEN_FILES)

@@ -181,8 +181,6 @@ def test_process_algorithm_help(kind, function, options, capsys):
       "--momentsrc", "moments", "--azSpacingDeg", "1"], "cannot be used with --momentsrc"),
     (["-o", "spectra", "fuzzyDCA.addFields", "--spectrasrc", "spectra",
       "--filterStrength", "bad"], "invalid float value"),
-    (["-o", "spectra", "fuzzyDCA.addFields", "--spectrasrc", "spectra",
-      "--lazy"], "does not provide a saved recipe"),
     (["-o", "spectra", "standard.calculatePPIDPSD", "--iqsrc", "iq",
       "--includeMaskedIQ=true"], "ignored explicit argument"),
 ])
@@ -214,7 +212,7 @@ def test_process_confirms_batch_before_processing(tmp_path, monkeypatch, answer)
         assert "2 existing output" in prompt
         return answer
 
-    def process(function, kind, job, inputs, kwargs, output, verbose, overwrite, recipe_builder):
+    def process(function, kind, job, inputs, kwargs, output, verbose, overwrite, lazy):
         assert overwrite
         events.append(output.name)
 
@@ -328,3 +326,84 @@ def test_lazy_acf_moments_defers_fields_and_mask_in_memory_and_on_disk(tmp_path)
     finally:
         eager_disk.ds.close()
         lazy_disk.ds.close()
+
+
+def test_lazy_spectra_defers_fields_and_mask_and_chains_lazy_moments(tmp_path, monkeypatch):
+    import dask.array as da
+    from netCDF4 import Dataset
+    import frxx.proc.spectra.standard as spectra_std
+
+    iq_path = _write_iq(tmp_path / "iq")
+    lazy_moments_dir = tmp_path / "lazy_moments"
+    eager_spectra_dir = tmp_path / "eager_spectra"
+    lazy_spectra_dir = tmp_path / "lazy_spectra"
+
+    assert main([
+        "--lazy", "-p", "moments", "standard.calculateDualPolPPIACF",
+        "--iqsrc", str(iq_path), "--dest", str(lazy_moments_dir),
+        "--azSpacingDeg", "1", "--beamOverlapDeg", "0",
+        "--SNRthresholddB", "15", "-inf", "--iq_iq", "iq_compressed",
+    ]) == 0
+
+    common_args = [
+        "--iqsrc", str(iq_path),
+        "--momentsrc", str(lazy_moments_dir),
+        "--nBootstraps", "0",
+        "--NFT", "8",
+        "--SNRthresholddB", "-inf", "-inf",
+        "--iq_iq", "iq_compressed",
+    ]
+    assert main(["-p", "spectra", "standard.calculatePPIDPSD", *common_args, "--dest", str(eager_spectra_dir)]) == 0
+    assert main(["--lazy", "-p", "spectra", "standard.calculatePPIDPSD", *common_args, "--dest", str(lazy_spectra_dir)]) == 0
+
+    suffix = iq_path.name.removeprefix("frxxIQ.")
+    eager_path = eager_spectra_dir / f"frxxS.{suffix}"
+    lazy_path = lazy_spectra_dir / f"frxxS.{suffix}"
+    with Dataset(eager_path) as disk:
+        assert "frxx_delayed_compute" in disk.ncattrs()
+    with Dataset(lazy_path) as disk:
+        for omitted in ("PSDH", "PSDV", "sZDR", "sRHOHV", "mask"):
+            assert omitted not in disk.variables
+
+    # Processor without a saved recipe fails cleanly under --lazy
+    assert main([
+        "--lazy", "-p", "spectra", "fuzzyDCA.addFields",
+        "--spectrasrc", str(eager_path), "--dest", str(tmp_path / "fuzzy_lazy"),
+    ]) == 1
+
+    # Reading a single radial must only compute that radial and receive only its sliced IQ window
+    real_process_ray = spectra_std._processRay
+    ray_calls = []
+
+    def spy_process_ray(iqh, iqv, *args, **kwargs):
+        ray_calls.append(iqh.shape[1])
+        return real_process_ray(iqh, iqv, *args, **kwargs)
+
+    monkeypatch.setattr(spectra_std, "_processRay", spy_process_ray)
+
+    eager_s = frxxDataFromFile(eager_path)
+    lazy_s = frxxDataFromFile(lazy_path)
+    try:
+        assert isinstance(lazy_s.ds["PSDH"].data, da.Array)
+        assert isinstance(lazy_s.ds["mask"].data, da.Array)
+        assert len(ray_calls) == 0
+        assert len(lazy_s.ds["time"]) > 1
+
+        one_ray = lazy_s.getDataField("PSDH")[0].compute()
+        assert len(ray_calls) == 1
+        assert ray_calls[0] < 48  # sliced to just radial 0's pulse window, not the full 48-pulse sweep
+        np.testing.assert_allclose(one_ray, eager_s.getDataField("PSDH")[0], atol=0.02, equal_nan=True)
+
+        np.testing.assert_allclose(lazy_s.ds["PSDH"].values, eager_s.ds["PSDH"].values, atol=0.02, equal_nan=True)
+        np.testing.assert_allclose(lazy_s.ds["sZDR"].values, eager_s.ds["sZDR"].values, atol=0.02, equal_nan=True)
+        np.testing.assert_array_equal(lazy_s.ds["mask"].values, eager_s.ds["mask"].values)
+    finally:
+        eager_s.ds.close()
+        lazy_s.ds.close()
+
+    # Eager output has a saved recipe, so --omitvars works in place
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    assert main(["--omitvars", "PSDH", "--src", str(eager_spectra_dir)]) == 0
+    with Dataset(eager_path) as disk:
+        assert "PSDH" not in disk.variables
+        assert "PSDV" in disk.variables

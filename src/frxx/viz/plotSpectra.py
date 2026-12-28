@@ -28,6 +28,8 @@ def plotRangeDoppler(
     clims: Tuple[Number, Number, int] | None = None,
     backend: bool = True,
     dpi: Number = 300,
+    useTopo: bool = True,
+    ylim: Tuple[Number, Number] | None = None,
 ):
     import cmweather  # noqa: F401 - registers radar colormaps
     if clims is not None:
@@ -57,9 +59,23 @@ def plotRangeDoppler(
     start = (1 - axFrac) / 2
     ax = fig.add_axes((start, start, axFrac, start + axFrac))
 
-    plot = ax.pcolormesh(
-        velMS, rangesKM, data,
-        cmap=cmap, vmin=vmin, vmax=vmax,
+    dv = float(velMS[1] - velMS[0]) if len(velMS) > 1 else 1.0
+    dr = float(rangesKM[1] - rangesKM[0]) if len(rangesKM) > 1 else 1.0
+    extent = (
+        float(velMS[0]) - dv / 2,
+        float(velMS[-1]) + dv / 2,
+        float(rangesKM[0]) - dr / 2,
+        float(rangesKM[-1]) + dr / 2,
+    )
+    plot = ax.imshow(
+        data,
+        origin="lower",
+        aspect="auto",
+        extent=extent,
+        interpolation="nearest",
+        cmap=cmap,
+        vmin=vmin,
+        vmax=vmax,
     )
     ax.axvline(x=0, color='grey', linestyle=':')
     xlabel = ax.set_xlabel('Doppler velocity (m/s)', size=4 * lm, labelpad=1)
@@ -72,39 +88,59 @@ def plotRangeDoppler(
     cbarBuffer = 0.125
     xr += (xr - xl) * cbarBuffer
     ax.set_xlim((xl, xr))
+    if ylim is not None:
+        ax.set_ylim(ylim)
 
     ax2 = ax.twinx()
-    rTicks = np.array(ax.get_yticks(), dtype=np.float64)
-
-    global cacheKey, cachedHt
-    localCacheKey = (
-        tuple(np.round(rTicks).astype(np.int32)),
-        round(az, 2),
-        round(el, 2),
-        round(radarHt, 1),
-        round(lat, 3),
-        round(lon, 3),
-    )
-    if localCacheKey == cacheKey:
-        htTicks = cachedHt
-    else:
-        htTicks = beamHeightWithRadarHeight(
-            rTicks, az, el, radarHt,
-            lat, lon,
-        ) / 1000
-        cacheKey = localCacheKey
-        cachedHt = htTicks
-
     ax2.tick_params(axis='both', labelsize=4 * lm, length=2, direction='in', pad=1)
-    if np.mean(htTicks) < 0.1:
-        ax2.set_yticks(rTicks, np.round(htTicks * 1000, decimals=2))
-        ax2.set_ylim(ax.get_ylim())
-        y2label = ax2.set_ylabel('Beam Height AGL (m)', size=4 * lm, labelpad=1)
-    else:
-        ax2.set_yticks(rTicks, np.round(htTicks, decimals=2))
-        ax2.set_ylim(ax.get_ylim())
-        y2label = ax2.set_ylabel('Beam Height AGL (km)', size=4 * lm, labelpad=1)
+    y2label = ax2.set_ylabel('Beam Height ARL (km)', size=4 * lm, labelpad=1)
     y2label._frxxBaseFontSize = 4
+
+    def _sync_height_axis(use_topo: bool):
+        global cacheKey, cachedHt
+        y0, y1 = ax.get_ylim()
+        allTicks = np.array(ax.get_yticks(), dtype=np.float64)
+        lo, hi = (y0, y1) if y0 <= y1 else (y1, y0)
+        visible = allTicks[(allTicks >= lo - 1e-9) & (allTicks <= hi + 1e-9)]
+        rTicks = visible if visible.size else allTicks
+        if rTicks.size == 0:
+            ax2.set_ylim((y0, y1))
+            return
+
+        if use_topo:
+            localCacheKey = (
+                tuple(np.round(rTicks, 4)),
+                round(az, 2),
+                round(el, 2),
+                round(radarHt, 1),
+                round(lat, 3),
+                round(lon, 3),
+            )
+            if localCacheKey == cacheKey:
+                htTicks = cachedHt
+            else:
+                htTicks = beamHeightWithRadarHeight(
+                    rTicks, az, el, radarHt,
+                    lat, lon, useTopo=True,
+                ) / 1000
+                cacheKey = localCacheKey
+                cachedHt = htTicks
+        else:
+            htTicks = beamHeightWithRadarHeight(
+                rTicks, az, el, radarHt,
+                lat, lon, useTopo=False,
+            ) / 1000
+
+        htDatum = "AGL" if use_topo else "ARL"
+        if np.mean(htTicks) < 0.1:
+            ax2.set_yticks(rTicks, np.round(htTicks * 1000, decimals=2))
+            y2label.set_text(f'Beam Height {htDatum} (m)')
+        else:
+            ax2.set_yticks(rTicks, np.round(htTicks, decimals=2))
+            y2label.set_text(f'Beam Height {htDatum} (km)')
+        ax2.set_ylim((y0, y1))
+
+    _sync_height_axis(useTopo)
 
     textBorderWidth = 0.75 * lm
 
@@ -156,7 +192,7 @@ def plotRangeDoppler(
     ])
     fieldTxt.set_zorder(10)
 
-    ax.callbacks.connect("ylim_changed", lambda changed: ax2.set_ylim(changed.get_ylim()))
+    ax.callbacks.connect("ylim_changed", lambda _changed: _sync_height_axis(False))
     return fig, ax, plot, cb
 
 

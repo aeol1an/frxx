@@ -17,6 +17,7 @@ from .. import masks
 from .frxxData import _FILL_VALUES, _apply_mask, frxxData
 
 _IQ_DIMS = ("pol", "range", "time", "iqdim")
+_IQ_PULSE_CHUNK = 1000
 _WAVEFORM_VARS = frozenset({
 	"waveform_iq", "waveform_sample_count", "waveform_name", "pulse_waveform_index",
 	"anchor_waveform_index", "anchor_name", "anchor_origin", "anchor_length",
@@ -218,11 +219,19 @@ class IQ(frxxData):
 			raise ValueError("Set all IQ object variables.")
 		self._validate_output_names([name])
 
+		field_encoding = dict(encoding)
+		n_time = self.ds.sizes["time"]
+		if n_time > 0:
+			field_encoding.setdefault(
+				"chunksizes",
+				(self.ds.sizes["pol"], self.ds.sizes["range"], min(_IQ_PULSE_CHUNK, n_time), 2),
+			)
+
 		self.ds[name] = self._constructDataArray(
 			data = data,
 			dims = list(_IQ_DIMS),
 			attrs = attrs,
-			encoding = encoding
+			encoding = field_encoding
 		)
 		self._addDataVarToList(name)
 
@@ -233,12 +242,33 @@ class IQ(frxxData):
 		dims = ("range", "time") if mask.ndim == 2 else ("pol", "range", "time")
 		if mask.shape != tuple(self.ds.sizes[dim] for dim in dims):
 			raise ValueError("IQ mask must have shape (range, time) or (pol, range, time).")
+		encoding = masks.MASK_ENCODING.copy()
+		n_time = self.ds.sizes["time"]
+		if n_time > 0:
+			encoding["chunksizes"] = tuple(
+				min(_IQ_PULSE_CHUNK, n_time) if dim == "time" else self.ds.sizes[dim]
+				for dim in dims
+			)
 		self.ds["mask"] = self._constructDataArray(
 			data=masks.as_flags(mask),
 			dims=list(dims),
 			attrs=masks.mask_attrs(comment),
-			encoding=masks.MASK_ENCODING.copy(),
+			encoding=encoding,
 		)
+
+	def save(self, filename: str | Path, *, omit: Sequence[str] | str = (), engine: str | None = None,
+			 overwrite: bool = True):
+		n_time = self.ds.sizes.get("time", 0)
+		if n_time > 0:
+			for name in self.dataVars + (["mask"] if "mask" in self.ds else []):
+				var = self.ds[name]
+				if "time" in var.dims and not var.encoding.get("chunksizes"):
+					var.encoding.pop("contiguous", None)
+					var.encoding["chunksizes"] = tuple(
+						min(_IQ_PULSE_CHUNK, n_time) if dim == "time" else self.ds.sizes[dim]
+						for dim in var.dims
+					)
+		super().save(filename, omit=omit, engine=engine, overwrite=overwrite)
 
 	def constructFilename(self) -> str:
 		return super()._constructFilename("frxxIQ")

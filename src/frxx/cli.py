@@ -81,7 +81,7 @@ def _convert_raw(reader, path: Path, dest: Path, copy_iq: bool, *,
 		if output.exists():
 			raise FileExistsError(f"Output already exists: {output}")
 		recipe = DelayedCompute(filePath=output)
-		recipe.addComputation(function, iq.dataVars, kwargs, scope="file")
+		recipe.addComputation(function, iq.dataVars, kwargs)
 		iq.setDelayedCompute(recipe)
 		if verbose:
 			print(f"Saving {output.resolve()}", flush=True)

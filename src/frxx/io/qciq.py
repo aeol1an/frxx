@@ -216,6 +216,5 @@ def _set_recipe(iq: IQ, target: Path, fragments):
                 {"input": recipe.dependency(path, "IQ", field), "pulses": [first, last]}
                 for path, first, last in paths
             ], "dtype": iq.ds[field].dtype.str},
-            scope="file",
         )
     iq.setDelayedCompute(recipe)

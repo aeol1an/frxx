@@ -203,6 +203,18 @@ def _write_cache_atomic(cache_path: Path, payload: dict) -> None:
         pass
 
 
+def _module_mtimes_valid(module_mtimes: object) -> bool:
+    if not isinstance(module_mtimes, dict):
+        return False
+    for path_str, expected in module_mtimes.items():
+        try:
+            if os.stat(path_str).st_mtime_ns != expected:
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def _load_or_build_cache() -> dict:
     config_path, cache_path = _config_and_cache_paths()
     version = _frxx_version()
@@ -215,6 +227,7 @@ def _load_or_build_cache() -> dict:
             and cached.get("frxx_version") == version
             and cached.get("config_path") == str(config_path)
             and cached.get("config_mtime_ns") == mtime_ns
+            and _module_mtimes_valid(cached.get("module_mtimes"))
             and isinstance(cached.get("processors"), dict)
             and isinstance(cached.get("decoders"), list)
         ):

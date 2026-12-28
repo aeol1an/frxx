@@ -122,7 +122,7 @@ void azimuth_subset_py(
 }
 
 py::tuple subset_iq_py(
-    py::array iq,
+    py::object iq,
     i64 azimuth_index,
     i64 azimuth_count,
     bool azimuth_increasing,
@@ -140,7 +140,32 @@ py::tuple subset_iq_py(
     auto boundaries = map_const_int_matrix(typed_boundaries);
     auto range_indices = map_const_int_vector(typed_ranges);
 
-    return dispatch_complex(iq, "iq", [&](auto typed_iq, auto tag) {
+    if (shape_only) {
+        auto shape = iq.attr("shape").cast<py::tuple>();
+        if (shape.size() != 2) {
+            throw py::value_error("iq must be a 2-D array");
+        }
+        if (range_indices.size() < 2) {
+            throw py::value_error("iranges must contain a start and end index");
+        }
+        const i64 range_count = range_indices(1) + 1 - range_indices(0);
+        if (range_count < 0) {
+            throw py::value_error("negative dimensions are not allowed");
+        }
+        const i64 n_pulses = shape[1].cast<i64>();
+        auto window = translate_native_errors([&] {
+            return native::subset_pulse_window(
+                n_pulses, azimuth_index, azimuth_count, azimuth_increasing,
+                boundaries, swath_pulses, K, Koffset, average_strategy);
+        });
+        return py::make_tuple(
+            range_count, window.pulse_count,
+            window.first_pulse, window.stop_pulse,
+            window.first_azimuth, window.last_azimuth);
+    }
+
+    auto iq_array = iq.cast<py::array>();
+    return dispatch_complex(iq_array, "iq", [&](auto typed_iq, auto tag) {
         using Scalar = typename decltype(tag)::type;
         using Result = typename MatrixTypes<Scalar>::Result;
         auto input = map_const_matrix(typed_iq);
@@ -150,7 +175,7 @@ py::tuple subset_iq_py(
             result = native::subset_iq(
                 input, azimuth_index, azimuth_count, azimuth_increasing,
                 boundaries, range_indices, swath_pulses, K, Koffset,
-                average_strategy, shape_only);
+                average_strategy, false);
         });
         return py::make_tuple(
             py::cast(std::move(result.values)),

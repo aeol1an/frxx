@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 	) -> None: ...
 
 	def subsetIQcpp(
-		iq: ComplexArray,
+		iq: object,
 		iaz: int,
 		naz: int,
 		azIncreasing: bool,
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 		KOffset: int = 0,
 		avgStrat: int = 1,
 		shapeOnly: bool = False,
-	) -> tuple[ComplexArray, int, int]: ...
+	) -> tuple[ComplexArray, int, int] | tuple[int, int, int, int, int, int]: ...
 
 	def _subsetMask(
 		mask: NDArray[np.uint64],

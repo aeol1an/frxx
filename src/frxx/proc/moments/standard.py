@@ -316,64 +316,37 @@ def calculateDualPolPPIACF(
 		}
 	)
 
-	return m
-
-
-def _acf_recipe_builder(
-	result: moments,
-	iq: IQ,
-	azSpacingDeg: float = 1.0,
-	beamOverlapDeg: float = 0.0,
-	gstep: int = 1,
-	SNRthresholddB: Tuple[float, float] = (-np.inf, -np.inf),
-	subtractNoiseEstimate: bool = True,
-	delayed: bool = True,
-	*,
-	iq_iq: str = "iq",
-	out_DBZ: str = "DBZ",
-	out_VEL: str = "VEL",
-	out_WIDTH: str = "WIDTH",
-	out_ZDR: str = "ZDR",
-	out_PHIDP: str = "PHIDP",
-	out_RHOHV: str = "RHOHV",
-	out_SNRH: str = "SNRH",
-	out_SNRV: str = "SNRV",
-) -> list[str]:
 	source = iq.ds.encoding.get("source")
-	if not source:
-		raise ValueError("Saving a lazy ACF moment recipe requires an IQ input file path.")
-	iq_path = Path(source).resolve()
+	if source:
+		iq_path = Path(source).resolve()
+		recipe = DelayedCompute()
+		recipe_kwargs = {
+			"iqh": recipe.dependency(iq_path, "IQ", iq_iq, pol=0),
+			"iqv": recipe.dependency(iq_path, "IQ", iq_iq, pol=1),
+			"pulseBoundaries": pulseBoundaries,
+			"rkm": rkm,
+			"va": va,
+			"zcalh": zcalh,
+			"dcal": dcal,
+			"pcal": pcal,
+			"N0h": N0h,
+			"N0v": N0v,
+			"phaseReversed": bool(iq.phaseReversed),
+			"gstep": int(gstep),
+			"SNRthresholddB": [float(SNRthresholddB[0]), float(SNRthresholddB[1])],
+			"subtractNoiseEstimate": bool(subtractNoiseEstimate),
+		}
+		if iq.mask is not None:
+			recipe_kwargs["iq_mask"] = recipe.dependency(iq_path, "IQ", "mask")
+		recipe.addComputation(
+			_compute_acf_fields,
+			[out_DBZ, out_VEL, out_WIDTH, out_ZDR, out_PHIDP, out_RHOHV, out_SNRH, out_SNRV, "mask"],
+			recipe_kwargs,
+		)
+		m.setDelayedCompute(recipe)
 
-	zcalh, _zcalv = tuple(float(v) for v in iq.ds["Zcal"].values)
-	N0h, N0v = tuple(float(v) for v in iq.ds["noise"].values)
-	rkm = result.rm * np.float32(0.001)
-
-	recipe = DelayedCompute()
-	kwargs = {
-		"iqh": recipe.dependency(iq_path, "IQ", iq_iq, pol=0),
-		"iqv": recipe.dependency(iq_path, "IQ", iq_iq, pol=1),
-		"pulseBoundaries": result.ds["pulse_boundaries"].values,
-		"rkm": rkm,
-		"va": float(iq.va[0]),
-		"zcalh": zcalh + 8.0,
-		"dcal": float(iq.ds["Dcal"].values),
-		"pcal": float(iq.ds["Pcal"].values),
-		"N0h": N0h,
-		"N0v": N0v,
-		"phaseReversed": bool(iq.phaseReversed),
-		"gstep": int(gstep),
-		"SNRthresholddB": [float(SNRthresholddB[0]), float(SNRthresholddB[1])],
-		"subtractNoiseEstimate": bool(subtractNoiseEstimate),
-	}
-	if iq.mask is not None:
-		kwargs["iq_mask"] = recipe.dependency(iq_path, "IQ", "mask")
-
-	omitted = [out_DBZ, out_VEL, out_WIDTH, out_ZDR, out_PHIDP, out_RHOHV, out_SNRH, out_SNRV, "mask"]
-	recipe.addComputation(_compute_acf_fields, omitted, kwargs, scope="file")
-	result.setDelayedCompute(recipe)
-	return omitted
+	return m
 
 
 # CLI
 CLI_FUNCTIONS = {"calculateDualPolPPIACF": calculateDualPolPPIACF}
-CLI_RECIPE_BUILDERS = {"calculateDualPolPPIACF": _acf_recipe_builder}

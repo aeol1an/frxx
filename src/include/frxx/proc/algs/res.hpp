@@ -62,6 +62,27 @@ struct Complex128SubsetResult {
     frxx::utils::i64 pulse_count;
 };
 
+struct PulseWindow {
+    frxx::utils::i64 first_pulse;
+    frxx::utils::i64 stop_pulse;
+    frxx::utils::i64 first_azimuth;
+    frxx::utils::i64 last_azimuth;
+    frxx::utils::i64 pulse_count;
+};
+
+/// Compute the source pulse/azimuth window and output pulse count for a subset request.
+PulseWindow subset_pulse_window(
+    frxx::utils::i64 total_pulses,
+    frxx::utils::i64 azimuth_index,
+    frxx::utils::i64 azimuth_count,
+    bool azimuth_increasing,
+    ConstInt64MatrixRef pulse_boundaries,
+    frxx::utils::i64 swath_pulses = -1,
+    frxx::utils::i64 K = 1,
+    frxx::utils::i64 Koffset = 0,
+    frxx::utils::i64 average_strategy = 1
+);
+
 /// Copy a range-averaging IQ subset into an existing complex64 matrix.
 ///
 /// @param iq Source matrix indexed by range gate and pulse.

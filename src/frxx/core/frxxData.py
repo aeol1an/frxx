@@ -3,11 +3,11 @@ from typing import Optional, List, Union, Sequence, TYPE_CHECKING
 from numpy.typing import NDArray
 
 from pathlib import Path
+import errno
 import json
 import math
 import os
 import warnings
-from contextlib import ExitStack
 from contextvars import ContextVar
 from tempfile import NamedTemporaryFile
 
@@ -631,19 +631,33 @@ class frxxData(ABC):
 		if plan.computations:
 			disk.attrs[_RECIPE] = _recipe_json(plan._manifest(path), plan.vars, self.ds)
 
-		# Validate and construct the replacement graph before committing the file.
-		restored = _prepare_dataset(disk) if fields else None
+		# Validate and construct the replacement graph when omitting in-memory arrays.
+		need_restore = any(not isinstance(self.ds[name].data, da.Array) for name in fields)
+		restored = _prepare_dataset(disk) if need_restore else None
+		restored_closers = restored.encoding.pop("_frxx_dep_closers", ()) if restored is not None else ()
+		for var in disk.variables.values():
+			chunksizes = var.encoding.get("chunksizes")
+			if chunksizes is not None and len(chunksizes) == len(var.shape):
+				if all(size > 0 for size in var.shape):
+					var.encoding["chunksizes"] = tuple(min(int(c), int(s)) for c, s in zip(chunksizes, var.shape))
+				else:
+					var.encoding.pop("chunksizes", None)
 		with NamedTemporaryFile(dir=path.parent, suffix=".nc", delete=False) as output:
 			temporary = Path(output.name)
 		reserved = False
 		try:
-			disk.to_netcdf(temporary, engine=engine)
+			with d.config.set(scheduler="synchronous"):
+				disk.to_netcdf(temporary, engine=engine)
 			if not overwrite:
 				with path.open("xb"):
 					pass
 				reserved = True
 			os.replace(temporary, path)
 			reserved = False
+		except Exception:
+			for closer in restored_closers:
+				closer()
+			raise
 		finally:
 			temporary.unlink(missing_ok=True)
 			if reserved:
@@ -656,6 +670,18 @@ class frxxData(ABC):
 		if restored is not None:
 			for name in fields:
 				self.ds[name] = restored[name].variable
+			if restored_closers:
+				prev_close = self.ds._close
+
+				def close_with_restored():
+					try:
+						for closer in restored_closers:
+							closer()
+					finally:
+						if prev_close is not None:
+							prev_close()
+
+				self.ds.set_close(close_with_restored)
 
 	@abstractmethod
 	def addDataField(self, name: str, data, attrs, encoding):
@@ -723,9 +749,10 @@ class frxxData(ABC):
 			if var not in self.ds:
 				print(f"{var} either doesn't exist")
 				return False
-			elif notBad and not np.all(np.isfinite(self.ds[var].values)):
-				print(f"{var} has some nan or inf values.")
-				return False
+			if notBad and not np.issubdtype(self.ds[var].dtype, np.integer) and not np.issubdtype(self.ds[var].dtype, np.bool_):
+				if not np.all(np.isfinite(self.ds[var].values)):
+					print(f"{var} has some nan or inf values.")
+					return False
 		return True
 	def _checkRequiredFields(self):
 		#setInstrumentName function
@@ -819,6 +846,15 @@ class frxxData(ABC):
 			raise ValueError(f"Variables not in dataset: {invalid}")
 
 		self.ds.update(self.ds[vars].load()) #type: ignore
+
+	def close(self) -> None:
+		self.ds.close()
+
+	def __enter__(self):
+		return self
+
+	def __exit__(self, exc_type, exc, tb) -> None:
+		self.close()
 
 	@property
 	def type(self) -> str:
@@ -947,46 +983,6 @@ def _array_block(value, shape, dtype):
 	return block
 
 
-def _ray_slices(ds):
-	size = ds.sizes["velocity"]
-	slices = [(int(start), int(end) + 1) for start, end in ds["spectra_boundaries"].load().values]
-	if (not slices or slices[0][0] != 0 or slices[-1][1] != size
-			or any(start >= stop for start, stop in slices)
-			or any(stop != following_start for (_, stop), (following_start, _) in zip(slices, slices[1:]))):
-		raise ValueError("Deferred spectra fields require ray boundaries covering the velocity axis.")
-	return slices
-
-
-def _ray_arrays(ds, variables, tasks, ray_slices):
-	for name, info in variables.items():
-		dims = info["dims"]
-		shape = tuple(ds.sizes[dim] for dim in dims)
-		dtype = np.dtype(info["dtype"])
-		axis = dims.index("velocity" if ray_slices is not None else "time")
-		blocks = []
-		for index, task in enumerate(tasks):
-			if ray_slices is None:
-				block_shape = shape[:axis] + shape[axis + 1:]
-			else:
-				start, stop = ray_slices[index]
-				block_shape = (*shape[:axis], stop - start, *shape[axis + 1:])
-			block = d.delayed(_array_block)(task[name], block_shape, dtype)
-			blocks.append(da.from_delayed(block, shape=block_shape, dtype=dtype))
-		if not blocks:
-			array = da.empty(shape, dtype=dtype)
-		elif ray_slices is None:
-			array = da.stack(blocks, axis=axis)
-		else:
-			array = da.concatenate(blocks, axis=axis)
-		ds[name] = xr.Variable(dims, array, attrs=info["attrs"], encoding=info["encoding"])
-
-
-def _one_ray(value):
-	if isinstance(value, da.Array):
-		return value.rechunk(value.shape).to_delayed(optimize_graph=False).item()
-	return value
-
-
 def _rebase_source_files(ds, target):
 	sources = json.loads(ds.attrs["source_files"])
 	owner = ds.encoding.get("source") or target
@@ -1004,7 +1000,6 @@ def _recipe_manifest(ds):
 	# Read manifests written before file-scoped computations used the common schema.
 	for name, reader in manifest.pop("source_readers", {}).items():
 		manifest["computations"].append({
-			"scope": "file",
 			"function": "frxx.io.decoders.rk.readIQ.readIQSources",
 			"return_variables": [name],
 			"kwargs": {
@@ -1024,51 +1019,22 @@ def _recipe_json(manifest, fields, ds):
 	return json.dumps(_json_metadata(manifest), allow_nan=False, indent=2)
 
 
-def _open_delayed_input(path, arg, owner, index):
-	from ..io.caseManager import DelayedCompute, frxxDataFromFile
-
-	with ExitStack() as stack:
-		data = frxxDataFromFile(path, chunked=False)
-		stack.callback(data.ds.close)
-		declaring = stack.enter_context(xr.open_dataset(owner, decode_times=False, decode_timedelta=False)) if owner else None
-		value = DelayedCompute.readRay(data.ds, declaring, arg, index)
-		return d.compute(value, scheduler="synchronous")[0]
+def _missing_dependency(path: Path):
+	raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
 
 
 def _restore_variables(ds, plan, missing):
-	from ..io.caseManager import _is_dependency
+	from ..io.caseManager import _is_dependency, frxxDataFromFile
+	from ..utils import stringUtils as su
 
 	if not missing:
 		return
-	ray_slices = None
 	if "pulse_boundaries" in ds:
 		ds["pulse_boundaries"].load()
 	pending = [comp for comp in plan.computations if missing.keys() & set(comp.retVars)]
-	with ExitStack() as stack:
-		files = {plan.filePath: ds}
-		hydrated = {}
+	opened_deps: dict[Path, object] = {}
 
-		def source(path, field):
-			if path not in files:
-				try:
-					files[path] = stack.enter_context(xr.open_dataset(
-						path, decode_times=False, decode_timedelta=False, chunks={},
-					))
-				except FileNotFoundError:
-					files[path] = None
-			input_ds = files[path]
-			if input_ds is None or path == plan.filePath:
-				return input_ds
-			if (field not in input_ds and (field.removeprefix("m_") not in input_ds
-					or (field.startswith("m_") and "mask" not in input_ds))
-					and (_RECIPE in input_ds.attrs or _RECIPE in input_ds)):
-				if path not in hydrated:
-					hydrated[path] = _prepare_dataset(input_ds)
-				input_ds = hydrated[path]
-			if "spectra_boundaries" in input_ds:
-				input_ds["spectra_boundaries"].load()
-			return input_ds
-
+	try:
 		while pending:
 			waiting = []
 			for comp in pending:
@@ -1081,38 +1047,67 @@ def _restore_variables(ds, plan, missing):
 					waiting.append(comp)
 					continue
 				fields = {name: missing.pop(name) for name in comp.retVars if name in missing}
-				inputs = {key: source(path, arg["field"]) for key, (arg, path) in deps.items()}
 
-				def task(index):
-					values = {
-						key: plan._resolve_argument(key, value, comp.scope)
-						for key, value in comp.kwargs.items() if key not in deps
-					}
-					for key, (arg, path) in deps.items():
-						input_ds = inputs[key]
-						if input_ds is None:
-							owner = plan.filePath if index is not None and arg["frxx_data_type"] == "IQ" else None
-							values[key] = d.delayed(_open_delayed_input)(path, arg, owner, index)
+				values = {
+					key: plan._resolve_argument(key, value)
+					for key, value in comp.kwargs.items() if key not in deps
+				}
+				has_missing_dep = False
+				for key, (arg, path) in deps.items():
+					if path == plan.filePath:
+						values[key] = plan.readField(ds, arg)
+					else:
+						if path not in opened_deps:
+							try:
+								opened_deps[path] = frxxDataFromFile(path)
+							except FileNotFoundError:
+								opened_deps[path] = None
+						dep = opened_deps[path]
+						if dep is None:
+							has_missing_dep = True
+							values[key] = d.delayed(_missing_dependency)(path)
 						else:
-							values[key] = _one_ray(plan.readRay(input_ds, ds, arg, index))
-					return d.delayed(comp.call)(values)
+							values[key] = plan.readField(dep.ds, arg)
 
-				if comp.scope == "file":
-					outputs = task(None)
+				func = su.strToFunc(comp.function)
+				if not has_missing_dep and getattr(func, "_frxx_dask_graph", False) is True:
+					outputs = comp.call(values)
+					for name, info in fields.items():
+						shape = tuple(ds.sizes[dim] for dim in info["dims"])
+						dtype = np.dtype(info["dtype"])
+						val = outputs[name]
+						if isinstance(val, list):
+							array = da.concatenate(val, axis=1)
+						elif isinstance(val, da.Array):
+							array = val
+						else:
+							array = da.from_array(np.asarray(val, dtype=dtype), chunks=shape)
+						if array.dtype != dtype:
+							array = array.astype(dtype)
+						ds[name] = xr.Variable(info["dims"], array, attrs=info["attrs"], encoding=info["encoding"])
+				else:
+					outputs = d.delayed(comp.call)(values)
 					for name, info in fields.items():
 						shape = tuple(ds.sizes[dim] for dim in info["dims"])
 						dtype = np.dtype(info["dtype"])
 						array = da.from_delayed(d.delayed(_array_block)(outputs[name], shape, dtype), shape, dtype)
 						ds[name] = xr.Variable(info["dims"], array, attrs=info["attrs"], encoding=info["encoding"])
-				else:
-					if ray_slices is None and ds.attrs["frxx_data_type"] == "spectra":
-						ray_slices = _ray_slices(ds)
-					_ray_arrays(ds, fields, [task(index) for index in range(ds.sizes["time"])], ray_slices)
 			if len(waiting) == len(pending):
 				raise ValueError("Circular dependencies between deferred fields in the same file.")
 			pending = waiting
-	if missing:
-		raise ValueError(f"No reconstruction recipe for fields: {list(missing)}")
+		if missing:
+			raise ValueError(f"No reconstruction recipe for fields: {list(missing)}")
+	except Exception:
+		for dep in opened_deps.values():
+			if dep is not None:
+				dep.ds.close()
+		raise
+
+	if opened_deps:
+		closers = tuple(dep.ds.close for dep in opened_deps.values() if dep is not None)
+		if closers:
+			existing = ds.encoding.get("_frxx_dep_closers", ())
+			ds.encoding["_frxx_dep_closers"] = existing + closers
 
 
 def _validate_dataset_mask(ds):

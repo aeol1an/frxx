@@ -149,19 +149,26 @@ struct NativeSubsetResult {
     i64 pulse_count;
 };
 
-template <typename Matrix, typename Input>
-NativeSubsetResult<Matrix> subset_iq_impl(
-    const Input& iq,
+struct SubsetPlan {
+    Int64Vector first_pulses;
+    Int64Vector last_pulses;
+    i64 swath_pulses;
+    i64 window_start;
+    i64 window_stop;
+    i64 az_min;
+    i64 az_max;
+};
+
+SubsetPlan plan_subset(
+    i64 pulse_count,
     i64 azimuth_index,
     i64 azimuth_count,
     bool azimuth_increasing,
     ConstInt64MatrixRef pulse_boundaries,
-    ConstInt64VectorRef ranges,
     i64 swath_pulses,
     i64 K,
     i64 Koffset,
-    i64 average_strategy,
-    bool shape_only
+    i64 average_strategy
 ) {
     if (K < 1) {
         throw ArgumentError("K must be greater than 0.");
@@ -176,54 +183,8 @@ NativeSubsetResult<Matrix> subset_iq_impl(
     if (pulse_boundaries.cols() < 2) {
         throw ArgumentError("pulseBoundaries must have at least two columns");
     }
-    if (ranges.size() < 2) {
-        throw ArgumentError("iranges must contain a start and end index");
-    }
 
-    const i64 pulse_count = static_cast<i64>(iq.cols());
-    const i64 start_range = ranges(0);
-    const i64 range_count = ranges(1) + 1 - start_range;
-    if (range_count < 0) {
-        throw ArgumentError("negative dimensions are not allowed");
-    }
-
-    NativeSubsetResult<Matrix> result{Matrix(0, 0), range_count, swath_pulses};
-    const auto allocate = [&](i64 looks, i64 pulses) {
-        result.values.resize(subset_rows<Matrix>(range_count, looks), subset_cols<Matrix>(pulses));
-        if constexpr (is_mask<Matrix>) {
-            result.values.setZero();
-        }
-    };
-
-    if (K > 1 && average_strategy == 0) {
-        const i64 boundary_index = normalize_index(
-            azimuth_index, pulse_boundaries.rows(), "iaz");
-        const i64 boundary_start = pulse_boundaries(boundary_index, 0);
-        const i64 boundary_end = pulse_boundaries(boundary_index, 1);
-        const i64 center_pulse = boundary_start + floor_div(
-            boundary_end + 1 - boundary_start, 2);
-        if (center_pulse < 0 || center_pulse >= pulse_count) {
-            throw ArgumentError("Center pulse out of bounds.");
-        }
-        if (swath_pulses < 2) {
-            swath_pulses = boundary_end + 1 - boundary_start;
-        }
-
-        i64 first_pulse = center_pulse - floor_div(swath_pulses, 2);
-        i64 last_pulse = swath_pulses % 2 != 0
-            ? center_pulse + floor_div(swath_pulses, 2)
-            : center_pulse + floor_div(swath_pulses, 2) - 1;
-        first_pulse = std::max(i64{0}, first_pulse);
-        last_pulse = std::min(pulse_count - 1, last_pulse);
-        swath_pulses = last_pulse - first_pulse + 1;
-
-        if (!shape_only) {
-            allocate(K, swath_pulses);
-            range_subset_impl(
-                iq, result.values, K, Koffset, range_count,
-                start_range, first_pulse, last_pulse);
-        }
-    } else if (K > 1) {
+    if (K > 1 && average_strategy == 1) {
         if (azimuth_count < 1) {
             throw ArgumentError("naz must be greater than 0");
         }
@@ -244,11 +205,17 @@ NativeSubsetResult<Matrix> subset_iq_impl(
             swath_pulses = std::numeric_limits<i64>::max();
         }
 
+        i64 az_min = std::numeric_limits<i64>::max();
+        i64 az_max = -1;
+        i64 window_start = pulse_count;
+        i64 window_end = -1;
         for (i64 index = 0; index < K; ++index) {
             const i64 boundary_index = normalize_index(
                 azimuth_indices[static_cast<std::size_t>(index)],
                 pulse_boundaries.rows(), "azimuth index");
             azimuth_indices[static_cast<std::size_t>(index)] = boundary_index;
+            az_min = std::min(az_min, boundary_index);
+            az_max = std::max(az_max, boundary_index);
             const i64 boundary_start = pulse_boundaries(boundary_index, 0);
             const i64 boundary_end = pulse_boundaries(boundary_index, 1);
             const i64 center_pulse = boundary_start + floor_div(
@@ -256,6 +223,8 @@ NativeSubsetResult<Matrix> subset_iq_impl(
             if (center_pulse < 0 || center_pulse >= pulse_count) {
                 throw ArgumentError("A center pulse is out of bounds.");
             }
+            window_start = std::min(window_start, boundary_start);
+            window_end = std::max(window_end, boundary_end);
             if (swath_pulses == std::numeric_limits<i64>::max()) {
                 first_pulses(index) = boundary_end + 1 - boundary_start;
             }
@@ -286,53 +255,115 @@ NativeSubsetResult<Matrix> subset_iq_impl(
         swath_pulses = common_pulses;
         for (i64 index = 0; index < K; ++index) {
             last_pulses(index) = first_pulses(index) + swath_pulses - 1;
+            window_start = std::min(window_start, first_pulses(index));
+            window_end = std::max(window_end, last_pulses(index));
         }
 
-        if (!shape_only) {
-            allocate(K, swath_pulses);
-            azimuth_subset_impl(
-                iq, result.values, range_count, start_range,
-                first_pulses, last_pulses);
+        return {
+            std::move(first_pulses), std::move(last_pulses),
+            swath_pulses, window_start, window_end + 1, az_min, az_max,
+        };
+    }
+
+    const i64 boundary_index = normalize_index(
+        azimuth_index, pulse_boundaries.rows(), "iaz");
+    const i64 boundary_start = pulse_boundaries(boundary_index, 0);
+    const i64 boundary_end = pulse_boundaries(boundary_index, 1);
+    const i64 center_pulse = boundary_start + floor_div(
+        boundary_end + 1 - boundary_start, 2);
+    if (center_pulse < 0 || center_pulse >= pulse_count) {
+        throw ArgumentError("Center pulse out of bounds.");
+    }
+    if (swath_pulses < 2) {
+        swath_pulses = boundary_end + 1 - boundary_start;
+    }
+
+    i64 first_pulse = center_pulse - floor_div(swath_pulses, 2);
+    i64 last_pulse = swath_pulses % 2 != 0
+        ? center_pulse + floor_div(swath_pulses, 2)
+        : center_pulse + floor_div(swath_pulses, 2) - 1;
+    first_pulse = std::max(i64{0}, first_pulse);
+    last_pulse = std::min(pulse_count - 1, last_pulse);
+    swath_pulses = last_pulse - first_pulse + 1;
+
+    Int64Vector first_pulses(1);
+    Int64Vector last_pulses(1);
+    first_pulses(0) = first_pulse;
+    last_pulses(0) = last_pulse;
+    const i64 window_start = std::min(first_pulse, boundary_start);
+    const i64 window_end = std::max(last_pulse, boundary_end);
+    return {
+        std::move(first_pulses), std::move(last_pulses),
+        swath_pulses, window_start, window_end + 1, boundary_index, boundary_index,
+    };
+}
+
+template <typename Matrix, typename Input>
+NativeSubsetResult<Matrix> subset_iq_impl(
+    const Input& iq,
+    i64 azimuth_index,
+    i64 azimuth_count,
+    bool azimuth_increasing,
+    ConstInt64MatrixRef pulse_boundaries,
+    ConstInt64VectorRef ranges,
+    i64 swath_pulses,
+    i64 K,
+    i64 Koffset,
+    i64 average_strategy,
+    bool shape_only
+) {
+    if (ranges.size() < 2) {
+        throw ArgumentError("iranges must contain a start and end index");
+    }
+
+    const i64 start_range = ranges(0);
+    const i64 range_count = ranges(1) + 1 - start_range;
+    if (range_count < 0) {
+        throw ArgumentError("negative dimensions are not allowed");
+    }
+
+    const auto plan = plan_subset(
+        static_cast<i64>(iq.cols()), azimuth_index, azimuth_count,
+        azimuth_increasing, pulse_boundaries, swath_pulses,
+        K, Koffset, average_strategy);
+
+    NativeSubsetResult<Matrix> result{Matrix(0, 0), range_count, plan.swath_pulses};
+    if (shape_only) {
+        return result;
+    }
+
+    const auto allocate = [&](i64 looks, i64 pulses) {
+        result.values.resize(subset_rows<Matrix>(range_count, looks), subset_cols<Matrix>(pulses));
+        if constexpr (is_mask<Matrix>) {
+            result.values.setZero();
         }
+    };
+
+    if (K > 1 && average_strategy == 0) {
+        allocate(K, plan.swath_pulses);
+        range_subset_impl(
+            iq, result.values, K, Koffset, range_count,
+            start_range, plan.first_pulses(0), plan.last_pulses(0));
+    } else if (K > 1) {
+        allocate(K, plan.swath_pulses);
+        azimuth_subset_impl(
+            iq, result.values, range_count, start_range,
+            plan.first_pulses, plan.last_pulses);
     } else {
-        const i64 boundary_index = normalize_index(
-            azimuth_index, pulse_boundaries.rows(), "iaz");
-        const i64 boundary_start = pulse_boundaries(boundary_index, 0);
-        const i64 boundary_end = pulse_boundaries(boundary_index, 1);
-        const i64 center_pulse = boundary_start + floor_div(
-            boundary_end + 1 - boundary_start, 2);
-        if (center_pulse < 0 || center_pulse >= pulse_count) {
-            throw ArgumentError("Center pulse out of bounds.");
+        if (start_range < 0 || start_range + range_count > iq.rows()) {
+            throw BoundsError("range indices are out of bounds");
         }
-        if (swath_pulses < 2) {
-            swath_pulses = boundary_end + 1 - boundary_start;
-        }
-
-        i64 first_pulse = center_pulse - floor_div(swath_pulses, 2);
-        i64 last_pulse = swath_pulses % 2 != 0
-            ? center_pulse + floor_div(swath_pulses, 2)
-            : center_pulse + floor_div(swath_pulses, 2) - 1;
-        first_pulse = std::max(i64{0}, first_pulse);
-        last_pulse = std::min(pulse_count - 1, last_pulse);
-        swath_pulses = last_pulse - first_pulse + 1;
-
-        if (!shape_only) {
-            if (start_range < 0 || start_range + range_count > iq.rows()) {
-                throw BoundsError("range indices are out of bounds");
-            }
-            if constexpr (is_mask<Matrix>) {
-                allocate(1, swath_pulses);
-                range_subset_impl(
-                    iq, result.values, 1, 0, range_count, start_range,
-                    first_pulse, last_pulse);
-            } else {
-                result.values = iq.block(
-                    start_range, first_pulse, range_count, swath_pulses);
-            }
+        if constexpr (is_mask<Matrix>) {
+            allocate(1, plan.swath_pulses);
+            range_subset_impl(
+                iq, result.values, 1, 0, range_count, start_range,
+                plan.first_pulses(0), plan.last_pulses(0));
+        } else {
+            result.values = iq.block(
+                start_range, plan.first_pulses(0), range_count, plan.swath_pulses);
         }
     }
 
-    result.pulse_count = swath_pulses;
     return result;
 }
 
@@ -432,6 +463,26 @@ MaskVector subset_mask(
         mask, azimuth_index, azimuth_count, azimuth_increasing,
         pulse_boundaries, ranges, swath_pulses, K, Koffset,
         average_strategy, false).values.col(0);
+}
+
+PulseWindow subset_pulse_window(
+    i64 total_pulses,
+    i64 azimuth_index,
+    i64 azimuth_count,
+    bool azimuth_increasing,
+    ConstInt64MatrixRef pulse_boundaries,
+    i64 swath_pulses,
+    i64 K,
+    i64 Koffset,
+    i64 average_strategy
+) {
+    const auto plan = plan_subset(
+        total_pulses, azimuth_index, azimuth_count, azimuth_increasing,
+        pulse_boundaries, swath_pulses, K, Koffset, average_strategy);
+    return {
+        plan.window_start, plan.window_stop,
+        plan.az_min, plan.az_max, plan.swath_pulses,
+    };
 }
 
 }  // namespace frxx::proc::algs::res
