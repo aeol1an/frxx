@@ -54,7 +54,9 @@ def test_custom_processor_and_decoder_round_trip(tmp_path, config, capsys):
             iq.addDataField("scaled", array * scale, {}, {})
 
         def readIQ(path, *, copy=False, scale=1):
-            data = frxxDataFromFile(path, chunked=not copy)
+            data = frxxDataFromFile(path)
+            if copy:
+                data.load(["iq_compressed"])
             data.setSourceFile(path)
             return data
 

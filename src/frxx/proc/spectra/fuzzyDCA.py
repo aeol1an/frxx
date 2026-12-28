@@ -52,7 +52,7 @@ def processRays(
 
 def addFields(
 	s: spectra, pts: int = 9, filterStrength: float = 8.0, delayed = True,
-	*, s_PSDH: str = "PSDH", s_sZDR: str = "sZDR", s_sRHOHV: str = "sRHOHV",
+	*, in_spectra_PSDH: str = "PSDH", in_spectra_sZDR: str = "sZDR", in_spectra_sRHOHV: str = "sRHOHV",
 	out_sZDRv: str = "sZDRv", out_sRHOHVv: str = "sRHOHVv",
 	out_Arain: str = "Arain", out_Anrain: str = "Anrain", out_PSDHF: str = "PSDHF",
 ) -> None:
@@ -60,8 +60,8 @@ def addFields(
 	outputs = [out_sZDRv, out_sRHOHVv, out_Arain, out_Anrain, out_PSDHF]
 	s._validate_output_names(outputs)
 	sZDRv, sRHOHVv, Arain, Anrain, PSDHF = processRays(
-		s.getDataField(s_PSDH),
-		s.getDataField(s_sZDR), s.getDataField(s_sRHOHV),
+		s.getDataField(in_spectra_PSDH),
+		s.getDataField(in_spectra_sZDR), s.getDataField(in_spectra_sRHOHV),
 		s.vlens,
 		pts, filterStrength
 	)

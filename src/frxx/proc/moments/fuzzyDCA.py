@@ -46,7 +46,7 @@ def _processRays(PSDHF, PSDH, mask, VEL, va, flipVel):
 
 def addFields(
 	m: moments, s: spectra, delayed=False,
-	*, m_VEL: str = "VEL", s_PSDHF: str = "PSDHF", s_PSDH: str = "PSDH",
+	*, in_moments_VEL: str = "VEL", in_spectra_PSDHF: str = "PSDHF", in_spectra_PSDH: str = "PSDH",
 	out_DCAVEL: str = "DCAVEL", out_DCAVDIFF: str = "DCAVDIFF",
 ) -> None:
 	"""Add fuzzy DCA moments using the selected velocity and spectral fields."""
@@ -55,8 +55,8 @@ def addFields(
 	# The correction hypothesis test uses missing PSDH bins as evidence, so pass
 	# the spectrum with its stored validity mask applied.
 	DCAVEL, DCAVDIFF = _processRays(
-		s.getDataField(s_PSDHF), s.getDataField(s_PSDH), s.mask,
-		m.getDataField(m_VEL, masked=True), m.va[0], m.phaseReversed
+		s.getDataField(in_spectra_PSDHF), s.getDataField(in_spectra_PSDH), s.mask,
+		m.getDataField(in_moments_VEL, masked=True), m.va[0], m.phaseReversed
 	)
 	#DCAVEL, DCAVDIFF = _processRaysP(ListType(s.PSDHF), ListType(s.PSDH), m.VEL, m.va[0], m.phaseReversed)
 

@@ -141,7 +141,7 @@ def calculateDualPolPPIACF(
 	subtractNoiseEstimate: bool = True,
 	delayed: bool = False,
 	*,
-	iq_iq: str = "iq",
+	in_iq_iq: str = "iq",
 	out_DBZ: str = "DBZ",
 	out_VEL: str = "VEL",
 	out_WIDTH: str = "WIDTH",
@@ -157,8 +157,8 @@ def calculateDualPolPPIACF(
 
 	va = float(iq.va[0])
 
-	iqh = iq.getIQ(iq_iq, pol=0, pulses=slice(None))
-	iqv = iq.getIQ(iq_iq, pol=1, pulses=slice(None))
+	iqh = iq.getIQ(in_iq_iq, pol=0, pulses=slice(None))
+	iqv = iq.getIQ(in_iq_iq, pol=1, pulses=slice(None))
 	az = iq.az
 	el = iq.el
 
@@ -321,8 +321,8 @@ def calculateDualPolPPIACF(
 		iq_path = Path(source).resolve()
 		recipe = DelayedCompute()
 		recipe_kwargs = {
-			"iqh": recipe.dependency(iq_path, "IQ", iq_iq, pol=0),
-			"iqv": recipe.dependency(iq_path, "IQ", iq_iq, pol=1),
+			"iqh": recipe.dependency(iq_path, "IQ", in_iq_iq, pol=0),
+			"iqv": recipe.dependency(iq_path, "IQ", in_iq_iq, pol=1),
 			"pulseBoundaries": pulseBoundaries,
 			"rkm": rkm,
 			"va": va,

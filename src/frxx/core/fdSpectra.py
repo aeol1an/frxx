@@ -19,6 +19,13 @@ from ..utils import stringUtils as su
 AvgStrat = Annotated[Tuple[int, int] | None, "None if no averaging, or a Tuple of (K_r, K_az)"]
 SpectralRay = NDArray | da.Array
 
+SPECTRAL_DEALIAS_FIELD = "FRXXSDA"
+SPECTRAL_DEALIAS_ATTRS = {
+	"long_name": "spectral_dealiasing_fold_count",
+	"units": "unitless",
+}
+SPECTRAL_DEALIAS_ENCODING = {"dtype": "int8", "_FillValue": np.int8(0)}
+
 
 def _concatenate_rays(rays: List[SpectralRay], dtype=None) -> SpectralRay:
 	if all(isinstance(ray, np.ndarray) for ray in rays):
@@ -303,9 +310,15 @@ class spectra(frxxData):
 		nRays = len(self.ds["time"])
 		if len(data) != nRays:
 			raise ValueError("Number of rays passed does not equal length of time coordinate.")
+		fold_counts = name == SPECTRAL_DEALIAS_FIELD
+		if fold_counts:
+			attrs = SPECTRAL_DEALIAS_ATTRS
+			encoding = SPECTRAL_DEALIAS_ENCODING
 		
 		lens = []
 		for i, ray in enumerate(data):
+			if fold_counts and ray.dtype != np.dtype(np.int8):
+				raise TypeError(f"{SPECTRAL_DEALIAS_FIELD} ray {i} must have dtype int8")
 			shape = ray.shape
 			if len(shape) != 2:
 				raise ValueError(f"Counted {len(shape)} dimensions in ray {i}. Need 2!")
@@ -320,7 +333,7 @@ class spectra(frxxData):
 			raise ValueError("All data variables must have the same shape.")
 
 		self.ds[name] = self._constructDataArray(
-			data = _concatenate_rays(data, dtype=np.float32),
+			data = _concatenate_rays(data, dtype=np.int8 if fold_counts else np.float32),
 			dims = ["range", "velocity"],
 			attrs = attrs,
 			encoding = encoding

@@ -16,6 +16,14 @@ cacheKey = None
 cachedHt = None
 
 
+def setRangeDopplerXlim(ax, limits):
+    """Set the velocity bounds and append room for the inset colorbar."""
+    left, right = limits
+    padded = left, right + 0.125 * (right - left)
+    if ax.get_xlim() != padded:
+        ax.set_xlim(padded)
+
+
 def plotRangeDoppler(
     data: npt.NDArray,
     title: str, units: str,
@@ -30,6 +38,7 @@ def plotRangeDoppler(
     dpi: Number = 300,
     useTopo: bool = True,
     ylim: Tuple[Number, Number] | None = None,
+    xlim: Tuple[Number, Number] | None = None,
 ):
     import cmweather  # noqa: F401 - registers radar colormaps
     if clims is not None:
@@ -84,10 +93,7 @@ def plotRangeDoppler(
     ylabel._frxxBaseFontSize = 4
     ax.tick_params(axis='both', labelsize=4 * lm, length=2, direction='in', pad=1)
 
-    xl, xr = ax.get_xlim()
-    cbarBuffer = 0.125
-    xr += (xr - xl) * cbarBuffer
-    ax.set_xlim((xl, xr))
+    setRangeDopplerXlim(ax, ax.get_xlim() if xlim is None else xlim)
     if ylim is not None:
         ax.set_ylim(ylim)
 
@@ -144,7 +150,7 @@ def plotRangeDoppler(
 
     textBorderWidth = 0.75 * lm
 
-    cbarAx = ax.inset_axes(bounds=(0.875, 0.075, 0.1, 0.85))
+    cbarAx = ax.inset_axes(bounds=(0.875, 0.075, 0.1, 0.85), zorder=100)
     cb = fig.colorbar(
         plot,
         cax=cbarAx,
@@ -176,6 +182,7 @@ def plotRangeDoppler(
         va='bottom', ha='center', fontsize=5 * lm, color='white',
     )
     unitsText._frxxBaseFontSize = 5
+    unitsText.set_zorder(100)
     unitsText.set_path_effects([
         pe.withStroke(linewidth=textBorderWidth * 1.5, foreground='black'),
         pe.Normal(),
@@ -190,7 +197,7 @@ def plotRangeDoppler(
         pe.withStroke(linewidth=textBorderWidth * 2, foreground='black'),
         pe.Normal(),
     ])
-    fieldTxt.set_zorder(10)
+    fieldTxt.set_zorder(100)
 
     if useTopo:
         ax.callbacks.connect("ylim_changed", lambda changed: ax2.set_ylim(changed.get_ylim()))

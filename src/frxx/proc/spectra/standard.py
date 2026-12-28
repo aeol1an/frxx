@@ -36,6 +36,7 @@ def _processRay(
 	iq_mask=None,
 	moment_mask=None,
 	includeMaskedIQ=False,
+	dcal=0.0,
 ):
 	nr = iqh.shape[0]
 	gate_flags = np.zeros(nr, dtype=np.uint64)
@@ -74,9 +75,11 @@ def _processRay(
 		iqvs = iqvs.reshape(nr, K, pulse_count)[keep].reshape(-1, pulse_count)
 
 	products = algs.bootstrapDPSD.processRay_S(iqhs, iqvs, window, nBootstraps, K, NFT)
-	h, v, _, _ = products
+	h, v, szdr, srhohv = products
 	snr_flags = (flag_where(~((h - noisehDB) > SNRHThreshold), SNRH_THRESHOLD)
 				 | flag_where(~((v - noisevDB) > SNRVThreshold), SNRV_THRESHOLD))
+	if dcal != 0.0:
+		products = (h, v, szdr + dcal, srhohv)
 	if all_gates:
 		snr_flags |= gate_flags[:, None]
 		return (*map(np.ascontiguousarray, products), np.ascontiguousarray(snr_flags))
@@ -102,6 +105,7 @@ def processRays(
 	noisehDB = -np.inf, noisevDB = -np.inf,
 	SNRHThreshold = -np.inf, SNRVThreshold = -np.inf,
 	*, iq_mask=None, moment_mask=None, includeMaskedIQ=False,
+	dcal=0.0,
 ):
 	pulseBoundaries = np.asarray(pulseBoundaries, dtype=np.int64)
 	if iq_mask is not None and getattr(iq_mask, "ndim", 0) == 3:
@@ -137,6 +141,7 @@ def processRays(
 				noisehDB, noisevDB, SNRHThreshold, SNRVThreshold,
 				iq_mask[:, p_start:p_stop] if iq_mask is not None else None,
 				moment_mask[az] if moment_mask is not None else None, includeMaskedIQ,
+				float(dcal),
 			)
 		)
 
@@ -164,12 +169,12 @@ def calculatePPIDPSD(
 	iq: IQ, m: moments | None = None, 
 	azSpacingDeg: float | None = None, beamOverlapDeg: float | None = None,
 	SNRthresholddB: Tuple[float,float] = (-np.inf, -np.inf), 
-	nBootstraps: int = 50, 
-	swathPulses: int | None = None, NFT: int | None = None, window: str = "blackman",
+	nBootstraps: int = 0,
+	swathPulses: int | None = None, NFT: int | None = None, window: str = "blackman_nuttall",
 	K: int = 1, KOffset: str | None = None, avgStrat: str | None = None,
 	delayed = True,
 	*, includeMaskedMoments: bool = False, includeMaskedIQ: bool = False,
-	iq_iq: str = "iq",
+	in_iq_iq: str = "iq",
 	out_PSDH: str = "PSDH", out_PSDV: str = "PSDV",
 	out_sZDR: str = "sZDR", out_sRHOHV: str = "sRHOHV",
 ) -> spectra:
@@ -265,11 +270,12 @@ def calculatePPIDPSD(
 	azIncreasing = np.mean(np.sign(np.diff(az))) > 0
 	k, a = algs.res._subsetIQStrToInt(KOffset, avgStrat)
 	pulses_slice = slice(None) if delayed else None
-	iqh = iq.getIQ(iq_iq, pol=0, pulses=pulses_slice)
-	iqv = iq.getIQ(iq_iq, pol=1, pulses=pulses_slice)
+	iqh = iq.getIQ(in_iq_iq, pol=0, pulses=pulses_slice)
+	iqv = iq.getIQ(in_iq_iq, pol=1, pulses=pulses_slice)
 	iq_mask = iq.mask
 	if iq_mask is not None and iq_mask.ndim == 3:
 		iq_mask = iq_mask[0] | iq_mask[1]
+	dcal = float(iq.ds["Dcal"].values)
 	PSDH, PSDV, sZDR, sRHOHV, mask = processRays(
 		iqh, iqv, pulseBoundaries, azIncreasing, w, swathPulses,
 		nBootstraps,
@@ -277,6 +283,7 @@ def calculatePPIDPSD(
 		a, NFT,
 		iq.N0H, iq.N0V, SNRHThreshold=SNRthresholddB[0], SNRVThreshold=SNRthresholddB[1],
 		iq_mask=iq_mask, moment_mask=moment_mask, includeMaskedIQ=includeMaskedIQ,
+		dcal=dcal,
 	)
 
 	s = spectra()
@@ -351,8 +358,8 @@ def calculatePPIDPSD(
 		iq_path = Path(source).resolve()
 		recipe = DelayedCompute()
 		recipe_kwargs = {
-			"iqh": recipe.dependency(iq_path, "IQ", iq_iq, pol=0),
-			"iqv": recipe.dependency(iq_path, "IQ", iq_iq, pol=1),
+			"iqh": recipe.dependency(iq_path, "IQ", in_iq_iq, pol=0),
+			"iqv": recipe.dependency(iq_path, "IQ", in_iq_iq, pol=1),
 			"pulseBoundaries": pulseBoundaries,
 			"azIncreasing": bool(azIncreasing),
 			"window": int(w),
@@ -367,6 +374,7 @@ def calculatePPIDPSD(
 			"SNRHThreshold": float(SNRthresholddB[0]),
 			"SNRVThreshold": float(SNRthresholddB[1]),
 			"includeMaskedIQ": bool(includeMaskedIQ),
+			"dcal": dcal,
 		}
 		if iq.mask is not None:
 			recipe_kwargs["iq_mask"] = recipe.dependency(iq_path, "IQ", "mask")

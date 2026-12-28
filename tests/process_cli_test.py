@@ -57,13 +57,13 @@ def test_standard_processors_propagate_input_flags(tmp_path):
         iq.setMask(flags)
         inherited = user_flag | masks.IQ_INVALID
 
-        moments = calculateDualPolPPIACF(iq, gstep=2, iq_iq="iq_compressed")
+        moments = calculateDualPolPPIACF(iq, gstep=2, in_iq_iq="iq_compressed")
         expected = np.zeros(moments.mask.shape, dtype=np.uint64)
         expected[:, 1] = inherited
         np.testing.assert_array_equal(moments.mask & np.uint64(inherited), expected)
 
         spectra = calculatePPIDPSD(
-            iq, K=3, avgStrat="r", nBootstraps=0, iq_iq="iq_compressed",
+            iq, K=3, avgStrat="r", nBootstraps=0, in_iq_iq="iq_compressed",
         )
         actual = spectra.mask[0].compute() & np.uint64(inherited)
         expected = np.zeros_like(actual)
@@ -80,7 +80,7 @@ def test_spectra_bootstrap_only_receives_enabled_gates(tmp_path, monkeypatch, in
 
     iq = frxxDataFromFile(_write_iq(tmp_path / "input"))
     with iq.ds:
-        moments = calculateDualPolPPIACF(iq, iq_iq="iq_compressed")
+        moments = calculateDualPolPPIACF(iq, in_iq_iq="iq_compressed")
         moment_flags = np.zeros_like(moments.mask)
         moment_flags[0] = masks.SNRH_THRESHOLD
         moment_flags[1, 5] = masks.SNRV_THRESHOLD
@@ -100,7 +100,7 @@ def test_spectra_bootstrap_only_receives_enabled_gates(tmp_path, monkeypatch, in
 
         monkeypatch.setattr(standard.algs.bootstrapDPSD, "processRay_S", track_bootstrap)
         result = standard.calculatePPIDPSD(
-            iq, moments, iq_iq="iq_compressed", nBootstraps=2, K=3, avgStrat="r",
+            iq, moments, in_iq_iq="iq_compressed", nBootstraps=2, K=3, avgStrat="r",
             includeMaskedMoments=include_moments, includeMaskedIQ=include_iq,
         )
         fields = ("PSDH", "PSDV", "sZDR", "sRHOHV")
@@ -138,11 +138,48 @@ def test_spectra_moment_mask_requires_matching_range(tmp_path):
 
     iq = frxxDataFromFile(_write_iq(tmp_path / "input"))
     with iq.ds:
-        moments = calculateDualPolPPIACF(iq, gstep=2, iq_iq="iq_compressed")
+        moments = calculateDualPolPPIACF(iq, gstep=2, in_iq_iq="iq_compressed")
         with pytest.raises(ValueError, match="range coordinates must match"):
-            calculatePPIDPSD(iq, moments, iq_iq="iq_compressed")
-        result = calculatePPIDPSD(iq, moments, iq_iq="iq_compressed", includeMaskedMoments=True)
+            calculatePPIDPSD(iq, moments, in_iq_iq="iq_compressed")
+        result = calculatePPIDPSD(iq, moments, in_iq_iq="iq_compressed", includeMaskedMoments=True)
         np.testing.assert_array_equal(result.rm, iq.rm)
+
+
+def test_spectra_applies_dcal_and_preserves_delayed_compute(tmp_path):
+    from frxx.proc.spectra.standard import calculatePPIDPSD
+
+    iq_path = _write_iq(tmp_path / "input")
+    iq = frxxDataFromFile(iq_path)
+    with iq.ds:
+        iq.setCal([0.0, 0.0], 0.0, 0.0)
+        uncal = calculatePPIDPSD(
+            iq, nBootstraps=0, SNRthresholddB=(10.0, 10.0), in_iq_iq="iq_compressed", delayed=False,
+        )
+
+        dcal = -2.25
+        iq.setCal([12.5, 9.0], dcal, 15.0)
+        iq.save(iq_path)
+        cal = calculatePPIDPSD(
+            iq, nBootstraps=0, SNRthresholddB=(10.0, 10.0), in_iq_iq="iq_compressed", delayed=False,
+        )
+
+        for ray in range(len(cal.PSDH)):
+            np.testing.assert_allclose(cal.PSDH[ray], uncal.PSDH[ray], rtol=0, atol=1e-5)
+            np.testing.assert_allclose(cal.sZDR[ray], uncal.sZDR[ray] + dcal, rtol=0, atol=1e-4)
+            np.testing.assert_allclose(cal.PSDV[ray], uncal.PSDV[ray], rtol=0, atol=1e-5)
+            np.testing.assert_allclose(cal.sRHOHV[ray], uncal.sRHOHV[ray], rtol=0, atol=1e-5)
+            np.testing.assert_array_equal(cal.mask[ray], uncal.mask[ray])
+
+        header_path = tmp_path / "spectra_header.nc"
+        cal.save(header_path, omit=["PSDH", "PSDV", "sZDR", "sRHOHV", "mask"])
+        reopened = frxxDataFromFile(header_path)
+        with reopened.ds:
+            for ray in range(len(cal.PSDH)):
+                np.testing.assert_allclose(reopened.PSDH[ray].compute(), cal.PSDH[ray], rtol=0, atol=1e-4)
+                np.testing.assert_allclose(reopened.sZDR[ray].compute(), cal.sZDR[ray], rtol=0, atol=1e-4)
+                np.testing.assert_allclose(reopened.PSDV[ray].compute(), cal.PSDV[ray], rtol=0, atol=1e-5)
+                np.testing.assert_allclose(reopened.sRHOHV[ray].compute(), cal.sRHOHV[ray], rtol=0, atol=1e-5)
+                np.testing.assert_array_equal(reopened.mask[ray].compute(), cal.mask[ray])
 
 
 @pytest.mark.parametrize("argv", [
@@ -156,7 +193,7 @@ def test_process_lists_format_processors(argv, capsys):
 
 
 @pytest.mark.parametrize(("kind", "function", "options"), [
-    ("moments", "standard.calculateDualPolPPIACF", ("--iqsrc", "--iq_iq", "--out_DBZ")),
+    ("moments", "standard.calculateDualPolPPIACF", ("--iqsrc", "--in_iq_iq", "--out_DBZ")),
     ("spectra", "standard.calculatePPIDPSD", (
         "--iqsrc", "--momentsrc", "--azSpacingDeg", "--nBootstraps",
         "--includeMaskedMoments", "--includeMaskedIQ",
@@ -233,7 +270,7 @@ def test_process_moments_and_spectra_pipeline(tmp_path, capsys):
 
     assert main(["-v", "-p", "-o", "moments", "standard.calculateDualPolPPIACF",
                  "--iqsrc", str(iq_path), "--dest", str(moments_dir),
-                 "--iq_iq", "iq_compressed", "--SNRthresholddB", "-inf", "12",
+                 "--in_iq_iq", "iq_compressed", "--SNRthresholddB", "-inf", "12",
                  "--out_VEL", "MYVEL", "--subtractNoiseEstimate", "false"]) == 0
     assert [line.split()[0] for line in capsys.readouterr().out.splitlines()] == [
         "Opening", "Computing", "Saving",
@@ -241,20 +278,20 @@ def test_process_moments_and_spectra_pipeline(tmp_path, capsys):
     assert main(["-p", "-o", "spectra", "standard.calculatePPIDPSD",
                  "--iqsrc", str(iq_path.parent), "--momentsrc", str(moments_dir),
                  "--dest", str(spectra_dir), "--nBootstraps", "0",
-                 "--iq_iq", "iq_compressed", "--out_PSDH", "MYPSD",
+                 "--in_iq_iq", "iq_compressed", "--out_PSDH", "MYPSD",
                  "--includeMaskedMoments", "--includeMaskedIQ"]) == 0
     assert main(["-p", "-o", "spectra", "standard.calculatePPIDPSD",
                  "--iqsrc", str(iq_path), "--azSpacingDeg", "1", "--beamOverlapDeg", "0",
-                 "--dest", str(spectra_beam_dir), "--iq_iq", "iq_compressed", "--nBootstraps", "0",
+                 "--dest", str(spectra_beam_dir), "--in_iq_iq", "iq_compressed", "--nBootstraps", "0",
                  "--SNRthresholddB", "-12.5", "-inf"]) == 0
     assert main(["-p", "-o", "spectra", "fuzzyDCA.addFields",
                  "--spectrasrc", str(spectra_dir / "frxxS.*.nc"),
-                 "--dest", str(spectra_dca_dir), "--s_PSDH", "MYPSD",
+                 "--dest", str(spectra_dca_dir), "--in_spectra_PSDH", "MYPSD",
                  "--out_PSDHF", "MYPSDHF", "--pts", "3"]) == 0
     assert main(["-p", "-o", "moments", "fuzzyDCA.addFields",
                  "--momentsrc", str(moments_dir), "--spectrasrc", str(spectra_dca_dir),
-                 "--dest", str(moments_dca_dir), "--m_VEL", "MYVEL", "--s_PSDH", "MYPSD",
-                 "--s_PSDHF", "MYPSDHF", "--out_DCAVDIFF", "MYDIFF"]) == 0
+                 "--dest", str(moments_dca_dir), "--in_moments_VEL", "MYVEL", "--in_spectra_PSDH", "MYPSD",
+                 "--in_spectra_PSDHF", "MYPSDHF", "--out_DCAVDIFF", "MYDIFF"]) == 0
 
     suffix = iq_path.name.removeprefix("frxxIQ.")
     spectrum = frxxDataFromFile(spectra_dca_dir / f"frxxS.{suffix}")
@@ -282,10 +319,10 @@ def test_lazy_acf_moments_defers_fields_and_mask_in_memory_and_on_disk(tmp_path)
     iq = frxxDataFromFile(iq_path)
     try:
         eager_mem = calculateDualPolPPIACF(
-            iq, azSpacingDeg=1, beamOverlapDeg=0, SNRthresholddB=(15.0, -np.inf), iq_iq="iq_compressed",
+            iq, azSpacingDeg=1, beamOverlapDeg=0, SNRthresholddB=(15.0, -np.inf), in_iq_iq="iq_compressed",
         )
         lazy_mem = calculateDualPolPPIACF(
-            iq, azSpacingDeg=1, beamOverlapDeg=0, SNRthresholddB=(15.0, -np.inf), delayed=True, iq_iq="iq_compressed",
+            iq, azSpacingDeg=1, beamOverlapDeg=0, SNRthresholddB=(15.0, -np.inf), delayed=True, in_iq_iq="iq_compressed",
         )
         assert isinstance(lazy_mem.ds["DBZ"].data, da.Array)
         assert isinstance(lazy_mem.ds["mask"].data, da.Array)
@@ -299,13 +336,13 @@ def test_lazy_acf_moments_defers_fields_and_mask_in_memory_and_on_disk(tmp_path)
         "-p", "moments", "standard.calculateDualPolPPIACF",
         "--iqsrc", str(iq_path), "--dest", str(eager_dir),
         "--azSpacingDeg", "1", "--beamOverlapDeg", "0",
-        "--SNRthresholddB", "15", "-inf", "--iq_iq", "iq_compressed",
+        "--SNRthresholddB", "15", "-inf", "--in_iq_iq", "iq_compressed",
     ]) == 0
     assert main([
         "--lazy", "-p", "moments", "standard.calculateDualPolPPIACF",
         "--iqsrc", str(iq_path), "--dest", str(lazy_dir),
         "--azSpacingDeg", "1", "--beamOverlapDeg", "0",
-        "--SNRthresholddB", "15", "-inf", "--iq_iq", "iq_compressed",
+        "--SNRthresholddB", "15", "-inf", "--in_iq_iq", "iq_compressed",
     ]) == 0
 
     suffix = iq_path.name.removeprefix("frxxIQ.")
@@ -342,7 +379,7 @@ def test_lazy_spectra_defers_fields_and_mask_and_chains_lazy_moments(tmp_path, m
         "--lazy", "-p", "moments", "standard.calculateDualPolPPIACF",
         "--iqsrc", str(iq_path), "--dest", str(lazy_moments_dir),
         "--azSpacingDeg", "1", "--beamOverlapDeg", "0",
-        "--SNRthresholddB", "15", "-inf", "--iq_iq", "iq_compressed",
+        "--SNRthresholddB", "15", "-inf", "--in_iq_iq", "iq_compressed",
     ]) == 0
 
     common_args = [
@@ -351,7 +388,7 @@ def test_lazy_spectra_defers_fields_and_mask_and_chains_lazy_moments(tmp_path, m
         "--nBootstraps", "0",
         "--NFT", "8",
         "--SNRthresholddB", "-inf", "-inf",
-        "--iq_iq", "iq_compressed",
+        "--in_iq_iq", "iq_compressed",
     ]
     assert main(["-p", "spectra", "standard.calculatePPIDPSD", *common_args, "--dest", str(eager_spectra_dir)]) == 0
     assert main(["--lazy", "-p", "spectra", "standard.calculatePPIDPSD", *common_args, "--dest", str(lazy_spectra_dir)]) == 0

@@ -135,7 +135,7 @@ def plotPPI(
 		pe.withStroke(linewidth=textBorderWidth * 1.5, foreground='black'),
 		pe.Normal(),
 	])
-	unitsText.set_zorder(10)
+	unitsText.set_zorder(100)
 
 	fieldTxt = ax.text(
 		0.02, 0.98, title, transform=ax.transAxes,
@@ -146,7 +146,7 @@ def plotPPI(
 		pe.withStroke(linewidth=textBorderWidth * 2, foreground='black'),
 		pe.Normal(),
 	])
-	fieldTxt.set_zorder(10)
+	fieldTxt.set_zorder(100)
 
 	ax.set_aspect('equal')
 
