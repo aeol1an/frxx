@@ -192,7 +192,10 @@ def plotRangeDoppler(
     ])
     fieldTxt.set_zorder(10)
 
-    ax.callbacks.connect("ylim_changed", lambda _changed: _sync_height_axis(False))
+    if useTopo:
+        ax.callbacks.connect("ylim_changed", lambda changed: ax2.set_ylim(changed.get_ylim()))
+    else:
+        ax.callbacks.connect("ylim_changed", lambda _changed: _sync_height_axis(False))
     return fig, ax, plot, cb
 
 
