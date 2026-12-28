@@ -28,8 +28,8 @@ jobs:
           VENV_PY="$RUNNER_TEMP/mpl-smoke/bin/python"
           VENV_PIP="$RUNNER_TEMP/mpl-smoke/bin/pip"
 
-          "$VENV_PIP" install --quiet --no-deps .
-          "$VENV_PIP" install --quiet packaging numpy
+          "$VENV_PIP" install --quiet .
+          "$VENV_PIP" install --quiet packaging
 
           VERSIONS=$("$VENV_PY" - <<'PY'
           import json, urllib.request
