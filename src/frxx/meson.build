@@ -1,6 +1,7 @@
 python_sources = files(
     '__init__.py',
     '_backend.py',
+    '_completion.py',
     'cli.py',
     'config.py',
     '_registry.py',

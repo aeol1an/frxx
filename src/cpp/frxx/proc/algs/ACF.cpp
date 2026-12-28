@@ -47,7 +47,7 @@ void compute_ray_m(
     const Eigen::Index start2 = lag < 0 ? abs_lag : 0;
     const auto a = X1.middleCols(start1, count).cast<std::complex<double>>();
     const auto b = X2.middleCols(start2, count).cast<std::complex<double>>();
-    result = (a * b.conjugate()).rowwise().sum() / static_cast<double>(nt);
+    result = (a * b.conjugate()).rowwise().sum() / static_cast<double>(count);
 }
 
 frxx::eigen::Array1D<std::complex<double>> compute_ray_m(

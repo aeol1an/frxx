@@ -64,13 +64,12 @@ PulseBoundaries find_pulse_boundaries(
     }
     const float half_swath = 0.5F *
         (pixel_width_degrees + 2.0F * beam_overlap_degrees);
-    const float angle_spacing = half_swath;
+    const float angle_spacing = pixel_width_degrees;
 
     frxx::eigen::Array1D<float> discrete(pulse_count);
     for (i64 index = 0; index < pulse_count; ++index) {
         discrete(index) = positive_degrees(
-            std::nearbyint(angle(index) / angle_spacing) * angle_spacing +
-            0.5F * angle_spacing);
+            std::nearbyint(angle(index) / angle_spacing) * angle_spacing);
     }
 
     frxx::eigen::Array1D<float> unique(pulse_count);

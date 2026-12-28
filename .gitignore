@@ -3,6 +3,7 @@
 
 #python artifact
 __pycache__/
+.pytest_cache
 
 #dont commit testing files
 test_*

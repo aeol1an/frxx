@@ -11,8 +11,8 @@ namespace frxx::proc::algs::acf {
 ///
 /// Both inputs are indexed by range and time and must have equal shapes.
 /// The result contains one complex128 value per range. Positive lags shift
-/// `X1`; negative lags shift `X2`. Normalization always uses the full
-/// time dimension, matching the original implementation.
+/// `X1`; negative lags shift `X2`. Normalization divides by the overlapped
+/// sample count `nt - |lag|`.
 void compute_ray_m(
     frxx::eigen::ConstArray2DRef<std::complex<float>> X1,
     frxx::eigen::ConstArray2DRef<std::complex<float>> X2,

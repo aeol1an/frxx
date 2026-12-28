@@ -438,6 +438,11 @@ def _add_options(parser, options):
 
 
 def main(argv: list[str] | None = None) -> int:
+	raw_argv = sys.argv[1:] if argv is None else list(argv)
+	if raw_argv and raw_argv[0] == "--_complete":
+		from ._completion import run_hidden_complete
+		return run_hidden_complete(raw_argv[1:])
+
 	parser = argparse.ArgumentParser(
 		description="Convert and QC raw IQ, process radar data, edit stored fields, or rebase file links.",
 		epilog=("With --fromraw, extra --name VALUE options are passed as kwargs to readIQ. "
@@ -470,6 +475,8 @@ def main(argv: list[str] | None = None) -> int:
 						  help="Store the named deferred fields in matching frxx files.")
 	commands.add_argument("--omitvars", nargs="+", metavar="VAR",
 						  help="Drop the named stored fields that have saved recipes.")
+	commands.add_argument("--completion", nargs="?", const="", metavar="SHELL",
+						  help="Print shell tab-completion script for bash, zsh, fish, powershell, or clink.")
 	for action, options in _COMMAND_OPTIONS.items():
 		options = {key: spec for key, spec in options.items()
 				   if key not in _SHARED_OPTIONS and (action != "process" or key not in _DATA_PATH_OPTIONS)}
@@ -502,6 +509,14 @@ def main(argv: list[str] | None = None) -> int:
 			owners = " or ".join(f"--{name}" for name, specs in _COMMAND_OPTIONS.items() if dest in specs)
 			parser.error(f"{flag} can only be used with {owners}.")
 	options = {dest: args[dest] for dest in active_options if dest in args}
+
+	if args["completion"] is not None:
+		from ._completion import completion_script
+		try:
+			print(completion_script(args["completion"] or None), end="")
+		except ValueError as error:
+			parser.error(str(error))
+		return 0
 
 	if any(args[name] is not None for name in ("addpath", "addmask", "registerproc", "registerdecoder")):
 		return _configure_extensions(parser, args)

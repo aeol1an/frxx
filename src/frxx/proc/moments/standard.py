@@ -33,10 +33,10 @@ def _processRays(
 	n_range, n_time = iqh.shape
 
 	def process_ray(first: int, last: int):
-		if first < 0 or last < first or last > n_time:
+		if first < 0 or last < first or last >= n_time:
 			raise IndexError("pulse boundary is outside the IQ matrix")
-		iqhs = np.ascontiguousarray(iqh[:, first:last], dtype=np.complex64)
-		iqvs = np.ascontiguousarray(iqv[:, first:last], dtype=np.complex64)
+		iqhs = np.ascontiguousarray(iqh[:, first:last + 1], dtype=np.complex64)
+		iqvs = np.ascontiguousarray(iqv[:, first:last + 1], dtype=np.complex64)
 		rv = algs.ACF.computeRay_M(iqvs, iqvs, 0)
 		rx = algs.ACF.computeRay_M(iqhs, iqvs, 0)
 		rh = [algs.ACF.computeRay_M(iqhs, iqhs, lag) for lag in lag_values]
@@ -92,7 +92,7 @@ def _compute_acf_fields(
 	Sv = np.abs(Rv) - (N0vLin if subtractNoiseEstimate else 0)
 
 	Sh[Sh <= 0] = np.nan
-	Sv[Sh <= 0] = np.nan
+	Sv[Sv <= 0] = np.nan
 
 	DBZ = 10 * np.log10(Sh * (rkm_arr ** 2)) + zcalh
 	s = -1 if phaseReversed else 1
@@ -104,7 +104,7 @@ def _compute_acf_fields(
 	PHIDP[PHIDP < -180] += 360
 	PHIDP[PHIDP > 180] -= 360
 
-	RHOHV = np.abs(Rx) / np.sqrt(Sh * Sv)
+	RHOHV = np.abs(Rx) / np.sqrt(np.abs(Rh[0]) * np.abs(Rv))
 	SNRH = 10 * np.log10(Sh / N0hLin)
 	SNRV = 10 * np.log10(Sv / N0vLin)
 
@@ -114,8 +114,7 @@ def _compute_acf_fields(
 		iq_mask_arr = np.asarray(iq_mask)
 		group_starts = np.arange(0, iq_mask_arr.shape[-2], gstep)
 		for ray, (start, stop) in enumerate(pb):
-			# The native ACF uses the second boundary as an exclusive stop.
-			flags = np.bitwise_or.reduce(iq_mask_arr[..., start:stop], axis=-1)
+			flags = np.bitwise_or.reduce(iq_mask_arr[..., start:stop + 1], axis=-1)
 			if flags.ndim == 2:
 				flags = np.bitwise_or.reduce(flags, axis=0)
 			mask[ray] |= np.bitwise_or.reduceat(flags, group_starts)

@@ -232,6 +232,35 @@ class CLITest(TestCase):
         self.assertEqual(error.exception.code, 2)
         self.assertIn("--apply can only be used with --editqc.", stderr.getvalue())
 
+    def test_completion_scripts_and_dynamic_candidates(self):
+        for shell in ("bash", "zsh", "fish", "powershell", "clink"):
+            with self.subTest(shell=shell), redirect_stdout(StringIO()) as stdout:
+                self.assertEqual(main(["--completion", shell]), 0)
+            self.assertIn("--_complete", stdout.getvalue())
+
+        with redirect_stdout(StringIO()) as stdout:
+            self.assertEqual(main(["--completion"]), 0)
+        self.assertIn('eval "$(frxx --completion bash)"', stdout.getvalue())
+
+        with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+            main(["--completion", "tcsh"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("Unsupported shell", stderr.getvalue())
+
+        cases = [
+            (["--_complete", "2", "frxx", "-vp", "m"], ["moments"]),
+            (["--_complete", "3", "frxx", "-vp", "moments", "s"], ["standard.calculateDualPolPPIACF"]),
+            (["--_complete", "4", "frxx", "-vp", "moments", "standard.calculateDualPolPPIACF", "--az"], ["--azSpacingDeg"]),
+            (["--_complete", "4", "frxx", "-vp", "moments", "standard.calculateDualPolPPIACF", "--SNR"], ["--SNRthresholddB"]),
+            (["--_complete", "5", "frxx", "-vp", "moments", "standard.calculateDualPolPPIACF", "--iqsrc", ""], ["__files__"]),
+            (["--_complete", "2", "frxx", "--fromraw", "r"], ["rk"]),
+            (["--_complete", "2", "frxx", "--qciq", "--ed"], ["--editqc"]),
+        ]
+        for argv, expected in cases:
+            with self.subTest(argv=argv), redirect_stdout(StringIO()) as stdout:
+                self.assertEqual(main(argv), 0)
+            self.assertEqual(stdout.getvalue().splitlines(), expected)
+
     def test_qciq_rejects_conflicting_qc_mode_options(self):
         for extra in (
             ["--saveqc", "--fromfile"],

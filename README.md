@@ -10,6 +10,37 @@ A library to produce and analyze weather radar moments and spectra from I/Q data
 pip install frxx
 ```
 
+### Shell autocompletion
+
+The `frxx` CLI supports dynamic tab completion for commands, `-p` formats (`iq`, `moments`, `spectra`), processor names (including custom registered processors), and each processor's own `--option` flags.
+
+**Add one of the following lines to your shell startup file** (then restart your shell or `source` the file):
+
+- **bash** (`~/.bashrc` on Linux / Git Bash, or `~/.bash_profile` on macOS):
+  ```bash
+  eval "$(frxx --completion bash)"
+  ```
+- **zsh** (`~/.zshrc`):
+  ```zsh
+  eval "$(frxx --completion zsh)"
+  ```
+- **fish** (`~/.config/fish/config.fish`):
+  ```fish
+  frxx --completion fish | source
+  ```
+- **PowerShell** (`$PROFILE`):
+  ```powershell
+  frxx --completion powershell | Out-String | Invoke-Expression
+  ```
+
+**Or run this one-time command** in Windows `cmd.exe` (requires [Clink](https://chrisant996.github.io/clink/), since stock `cmd.exe` does not support programmable tab completion):
+
+```bat
+frxx --completion clink > "%LOCALAPPDATA%\clink\frxx.lua"
+```
+
+Run `frxx --completion` with no arguments at any time to print these setup lines.
+
 ### CLI extensions
 
 Add the directory containing your Python module, then register the callable
