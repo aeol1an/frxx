@@ -13,8 +13,106 @@ env:
   CIBW_SKIP: "*-musllinux*"
 
 jobs:
+  mpl-smoke:
+    name: Matplotlib smoke (polar & quadmesh)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Smoke test polar & quadmesh across Matplotlib >= 3.10.9
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mpl-smoke"
+          VENV_PY="$RUNNER_TEMP/mpl-smoke/bin/python"
+          VENV_PIP="$RUNNER_TEMP/mpl-smoke/bin/pip"
+
+          "$VENV_PIP" install --quiet --no-deps .
+          "$VENV_PIP" install --quiet packaging numpy
+
+          VERSIONS=$("$VENV_PY" - <<'PY'
+          import json, urllib.request
+          from packaging.version import Version
+
+          with urllib.request.urlopen("https://pypi.org/pypi/matplotlib/json", timeout=30) as resp:
+              data = json.load(resp)
+
+          min_ver = Version("3.10.9")
+          versions = []
+          for ver_str, files in data["releases"].items():
+              try:
+                  ver = Version(ver_str)
+              except Exception:
+                  continue
+              if ver.is_prerelease or ver.is_devrelease or ver < min_ver:
+                  continue
+              if not files or all(f.get("yanked", False) for f in files):
+                  continue
+              versions.append(ver)
+
+          for ver in sorted(versions):
+              print(ver)
+          PY
+          )
+
+          for VER in $VERSIONS; do
+            echo "=== Testing Matplotlib $VER ==="
+            "$VENV_PIP" install --quiet --only-binary=:all: "matplotlib==$VER"
+            "$VENV_PY" - <<'PY'
+          import matplotlib
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+          import numpy as np
+          from frxx.viz import quadmesh
+          from frxx.viz.polar import PolarSweepArtist, ppi_polar_coords
+
+          # 1. Quadmesh C++ rasterizer smoke test
+          rng = np.random.default_rng(42)
+          az = np.linspace(0.0, 2.0 * np.pi, 181)
+          r = np.linspace(0.0, 100.0, 201)
+          R, A = np.meshgrid(r, az)
+          X, Y = R * np.sin(A), R * np.cos(A)
+          Z = rng.uniform(-10.0, 65.0, size=(len(az) - 1, len(r) - 1))
+          Z[10:20, 30:50] = np.nan
+
+          def render_quad():
+              fig, ax = plt.subplots(figsize=(3, 3), dpi=100)
+              ax.pcolormesh(X, Y, Z, shading="flat", cmap="viridis")
+              fig.canvas.draw()
+              buf = np.asarray(fig.canvas.buffer_rgba()).copy()
+              plt.close(fig)
+              return buf
+
+          quadmesh.install()
+          assert quadmesh.is_installed()
+          try:
+              fast = render_quad()
+          finally:
+              quadmesh.uninstall()
+          assert not quadmesh.is_installed()
+          assert not np.array_equal(fast, np.full_like(fast, 255))
+
+          # 2. Polar C++ rasterizer smoke test
+          r_c, r_e, t_c, t_e = ppi_polar_coords(np.linspace(1.0, 100.0, 200), np.arange(180) * 2.0, 0.5)
+          fig, ax = plt.subplots(figsize=(3, 3), dpi=100)
+          artist = PolarSweepArtist(r_c, r_e, t_c, t_e, Z.astype(np.float32), cmap="viridis", vmin=-10.0, vmax=65.0)
+          artist.set_transform(ax.transData)
+          artist.set_clip_box(ax.bbox)
+          ax.add_artist(artist)
+          ax.set_xlim(-100, 100)
+          ax.set_ylim(-100, 100)
+          fig.canvas.draw()
+          pbuf = np.asarray(fig.canvas.buffer_rgba()).copy()
+          plt.close(fig)
+          assert not np.array_equal(pbuf, np.full_like(pbuf, 255))
+          print(f"Matplotlib {matplotlib.__version__}: quadmesh OK, polar OK")
+          PY
+          done
+
   linux:
     name: Linux (${{ matrix.name }})
+    needs: mpl-smoke
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:

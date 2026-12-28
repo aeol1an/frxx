@@ -147,5 +147,4 @@ def plotRangeDoppler(
     fieldTxt.set_zorder(10)
     
     ax.callbacks.connect("ylim_changed", lambda changed: ax2.set_ylim(changed.get_ylim()))
-    xx, yy = np.meshgrid(velMS, rangesKM)
-    return fig, ax, plot, cb, (xx, yy)
+    return fig, ax, plot, cb

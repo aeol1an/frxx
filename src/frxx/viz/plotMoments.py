@@ -1,8 +1,3 @@
-from matplotlib.figure import Figure
-from matplotlib import rcParams
-from matplotlib.collections import QuadMesh
-import numpy as np
-
 from typing import Union, Tuple, cast
 Number = Union[int, float]
 
@@ -11,157 +6,150 @@ import numpy.typing as npt
 
 from matplotlib.figure import Figure
 from matplotlib.colors import Colormap
-from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 import matplotlib.patheffects as pe
 import matplotlib.text as mtext
 
 from frxx.utils.angleSplitter import trimSurveillance
-from frxx.utils.radarGeometry import ppi_geometry
+from frxx.viz.polar import PolarSweepArtist, ppi_polar_coords
 
-def elementMultuplier(scaleRate, width, aspectRatioWH):
-	return 1 + scaleRate*(max(width, width/aspectRatioWH)/2-1) #width multiplier
+
+def _text_scale(width: Number, height: Number) -> float:
+	"""Scale text linearly from 1.0 at 2 in (+0.25 per extra inch of the longer side)."""
+	return 0.5 + 0.25 * max(width, height)
+
 
 def plotPPI(
 	data: npt.NDArray,
 	title: str, units: str,
-	rangesKM: npt.NDArray, 
-	azimuths: npt.NDArray, 
-	elevation: Number, 
+	rangesKM: npt.NDArray,
+	azimuths: npt.NDArray,
+	elevation: Number,
 	width: Number = 2,
 	aspectRatioWH: float = np.sqrt(2),
 	dpi: int = 300,
-	xlim: Tuple[Number, Number] | None = None, 
+	xlim: Tuple[Number, Number] | None = None,
 	yCenter: Number | None = None,
 	cmap: Union[str, Colormap] = 'Carbone42',
 	clims: Tuple[Number, Number, int] | None = None,
 	backend: bool = True,
-	*,
-	geometry: tuple[npt.NDArray, npt.NDArray, npt.NDArray] | None = None,
 ):
-	"""Plot a PPI, optionally reusing its returned (xx, yy, corners)."""
-	import cmweather
+	"""Plot a PPI using the C++ (r, theta) polar sector rasterizer."""
+	import cmweather  # noqa: F401 - registers radar colormaps
+
 	stop = trimSurveillance(np.asarray(azimuths, dtype=np.float32))
 	data = data[:stop]
 	azimuths = azimuths[:stop]
-	shape = data.shape[:2]
-	if geometry is not None:
-		xx, yy, corners = geometry
-		if np.shape(xx) != shape or np.shape(yy) != shape:
-			raise ValueError(f"PPI geometry xx and yy must both match the plotted data shape {shape}.")
-		if np.shape(corners) != (shape[0] + 1, shape[1] + 1, 2):
-			raise ValueError(f"PPI corners do not match the plotted data shape {shape}.")
-	if not (clims is None):
+
+	if clims is not None:
 		vmin, vmax, ticknum = clims
 		ticks = np.linspace(vmin, vmax, ticknum)
 		oom = np.log10(np.abs(ticks).max())
-		rounding = 0 if oom >= 1 else  -(round(oom)-1)
+		rounding = 0 if oom >= 1 else -(round(oom) - 1)
 		ticks = np.round(ticks, rounding)
 	else:
-		vmin=None
-		vmax=None
+		vmin = None
+		vmax = None
 		ticks = None
-		
+
 	if width < 2:
 		raise ValueError("Minimum width of 2 needed for component space.")
 
-	aspectRatio = 1/aspectRatioWH
-	scaleRate = 0.5
-	lm = elementMultuplier(scaleRate, width, aspectRatioWH)
+	height = width / aspectRatioWH
+	lm = _text_scale(width, height)
 
 	if backend:
 		from matplotlib import pyplot as plt
-		fig = plt.figure(figsize=(width, width*aspectRatio), dpi=dpi)
+		fig = plt.figure(figsize=(width, height), dpi=dpi)
 	else:
-		fig = Figure(figsize=(width, width*aspectRatio), dpi=dpi)
+		fig = Figure(figsize=(width, height), dpi=dpi)
 	ax = fig.add_axes((0, 0, 1, 1))
-	
-	if geometry is None:
-		# Preserve the range scale used by existing PPI axes and cached geometry.
-		xx, yy, corners = ppi_geometry(rangesKM, azimuths, elevation)
+
+	r_centers, r_edges, theta_centers, theta_edges = ppi_polar_coords(
+		rangesKM, azimuths, float(elevation),
+	)
+	plot = PolarSweepArtist(
+		r_centers,
+		r_edges,
+		theta_centers,
+		theta_edges,
+		data,
+		cmap=cmap,
+		vmin=vmin,
+		vmax=vmax,
+		zorder=0,
+	)
+	plot.set_transform(ax.transData)
+	plot.set_clip_box(ax.bbox)
+	ax.add_artist(plot)
 
 	if (xlim is None) != (yCenter is None):
 		raise ValueError("xlim and yCenter should be set together.")
 	if xlim is None:
-		xlim = (np.min(xx), np.max(xx))
-		yCenter = np.mean(yy)
+		xmin, xmax, ymin, ymax = plot.data_extent()
+		xlim = (xmin, xmax)
+		yCenter = 0.5 * (ymin + ymax)
 	yCenter = cast(Number, yCenter)
 	dx = xlim[1] - xlim[0]
-	dy = aspectRatio * dx
-	ylim = (yCenter - 0.5*dy, yCenter + 0.5*dy)
-	
-	plot = QuadMesh(
-		corners,
-		array=data,
-		shading="flat",
-		cmap=cmap,
-		edgecolors="none",
-		antialiased=False,
-		snap=rcParams["pcolormesh.snap"],
-		zorder=0,
-	)
-	plot.set_clim(vmin, vmax)
-	plot.autoscale_None()
-	# The PPI limits below are explicit, so skip the mesh extent scan.
-	ax.add_collection(plot, autolim=False)
+	dy = dx / aspectRatioWH
+	ylim = (yCenter - 0.5 * dy, yCenter + 0.5 * dy)
+
 	ax.set_xlim(xlim)
 	ax.set_ylim(ylim)
 	ax.axis('off')
-	
-	textBorderWidth = 0.5*lm
 
-	#cbarAx = inset_axes(ax, width=2*0.1*lm, height=aspectRatio*width*0.85, loc='center right', borderpad=0.25)
-	cbarAx = ax.inset_axes(bounds=(0.9, 0.075, 0.075, 0.85), zorder = 100)
+	textBorderWidth = 0.5 * lm
+
+	cbarAx = ax.inset_axes(bounds=(0.9, 0.075, 0.075, 0.85), zorder=100)
 	cb = fig.colorbar(
 		plot,
-		cax = cbarAx,
-		ticks = ticks,
+		cax=cbarAx,
+		ticks=ticks,
 		extend="both",
 		orientation='vertical',
 	)
-	cbarAx.tick_params(labelsize=4*lm, direction='in', length = 2, pad=0)
+	cbarAx.tick_params(labelsize=4 * lm, direction='in', length=2, pad=0)
 	labels = [l for l in cbarAx.get_yticklabels() if l.get_text()]
 	for i, label in enumerate(labels):
 		label.set_color('black')
 		label.set_path_effects([pe.withStroke(linewidth=textBorderWidth, foreground='white')])
 		label._frxxBaseFontSize = 4
-		
+
 		_, y = label.get_position()
 		label.set_position((0.8, y))
 		label.set_ha('right')
-		
+
 		if i == 0:
 			label.set_va('bottom')
 		elif i == len(labels) - 1:
 			label.set_va('top')
-	
+
 	unitsText = cbarAx.text(
 		0.5, 1.06, units, transform=cbarAx.transAxes,
-		va='bottom', ha='center', fontsize=5*lm, color='darkblue'
+		va='bottom', ha='center', fontsize=5 * lm, color='darkblue'
 	)
 	unitsText._frxxBaseFontSize = 5
 	unitsText.set_path_effects([
-		pe.withStroke(linewidth=textBorderWidth*2, foreground='white')
+		pe.withStroke(linewidth=textBorderWidth * 2, foreground='white')
 	])
 	unitsText.set_zorder(10)
 
 	fieldTxt = ax.text(
 		0.02, 0.98, title, transform=ax.transAxes,
-		ha='left', va="top", fontsize=8*lm, color='darkblue'
+		ha='left', va="top", fontsize=8 * lm, color='darkblue'
 	)
 	fieldTxt._frxxBaseFontSize = 8
 	fieldTxt.set_path_effects([
-		pe.withStroke(linewidth=textBorderWidth*2, foreground='white')
+		pe.withStroke(linewidth=textBorderWidth * 2, foreground='white')
 	])
 	fieldTxt.set_zorder(10)
 
 	ax.set_aspect('equal')
-	
-	# Geometry: gate centers and packed corners.
-	return fig, ax, plot, cb, (xx, yy, corners)
+
+	return fig, ax, plot, cb
+
 
 def updatePPIAxesText(fig, ax, plot, cb, width, height):
-	scaleRate = 0.5
-	lm = elementMultuplier(scaleRate, width, width/height)
+	lm = _text_scale(width, height)
 	for text in fig.findobj(mtext.Text):
 		if not hasattr(text, '_frxxBaseFontSize'):
 			continue
