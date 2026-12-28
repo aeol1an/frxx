@@ -38,7 +38,7 @@ dependencies = [
 ]
 
 [project.scripts]
-frxx = "frxx.cli:main"
+frxx = "_frxx_cli:main"
 
 [project.urls]
 "Homepage" = "https://github.com/aeol1an/frxx"

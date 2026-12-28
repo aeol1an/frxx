@@ -39,6 +39,8 @@ The `frxx` CLI supports dynamic tab completion for commands, `-p` formats (`iq`,
 frxx --completion clink > "%LOCALAPPDATA%\clink\frxx.lua"
 ```
 
+**Using a conda environment or venv?** If `frxx` is not on your `PATH` until you activate the environment, `eval "$(frxx --completion ...)"` will fail when your shell starts. Instead, activate your environment once, run `frxx --completion <shell>`, and paste its printed output directly into your shell config file (`~/.bashrc`, `~/.zshrc`, `config.fish`, or `$PROFILE`). That works for all shells — the function is registered at startup and only invokes `frxx` when you press Tab.
+
 Run `frxx --completion` with no arguments at any time to print these setup lines.
 
 ### CLI extensions

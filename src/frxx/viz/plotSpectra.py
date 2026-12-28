@@ -106,7 +106,7 @@ def plotRangeDoppler(
         y2label = ax2.set_ylabel('Beam Height AGL (km)', size=4 * lm, labelpad=1)
     y2label._frxxBaseFontSize = 4
 
-    textBorderWidth = 0.5 * lm
+    textBorderWidth = 0.75 * lm
 
     cbarAx = ax.inset_axes(bounds=(0.875, 0.075, 0.1, 0.85))
     cb = fig.colorbar(
@@ -119,8 +119,11 @@ def plotRangeDoppler(
     cbarAx.tick_params(labelsize=4 * lm, direction='in', length=2, pad=0)
     labels = [l for l in cbarAx.get_yticklabels() if l.get_text()]
     for i, label in enumerate(labels):
-        label.set_color('black')
-        label.set_path_effects([pe.withStroke(linewidth=textBorderWidth, foreground='white')])
+        label.set_color('white')
+        label.set_path_effects([
+            pe.withStroke(linewidth=textBorderWidth, foreground='black'),
+            pe.Normal(),
+        ])
         label._frxxBaseFontSize = 4
 
         _, y = label.get_position()
@@ -134,20 +137,22 @@ def plotRangeDoppler(
 
     unitsText = cbarAx.text(
         0.5, 1.06, units, transform=cbarAx.transAxes,
-        va='bottom', ha='center', fontsize=5 * lm, color='darkblue',
+        va='bottom', ha='center', fontsize=5 * lm, color='white',
     )
     unitsText._frxxBaseFontSize = 5
     unitsText.set_path_effects([
-        pe.withStroke(linewidth=textBorderWidth, foreground='white')
+        pe.withStroke(linewidth=textBorderWidth * 1.5, foreground='black'),
+        pe.Normal(),
     ])
 
     fieldTxt = ax.text(
         0.02, 0.98, title, transform=ax.transAxes,
-        ha='left', va="top", fontsize=8 * lm, color='darkblue',
+        ha='left', va="top", fontsize=8 * lm, color='white',
     )
     fieldTxt._frxxBaseFontSize = 8
     fieldTxt.set_path_effects([
-        pe.withStroke(linewidth=textBorderWidth, foreground='white')
+        pe.withStroke(linewidth=textBorderWidth * 2, foreground='black'),
+        pe.Normal(),
     ])
     fieldTxt.set_zorder(10)
 
