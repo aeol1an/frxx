@@ -5,9 +5,6 @@
 __pycache__/
 .pytest_cache
 
-#dont commit testing files
-test_*
-
 #dno data uploaded
 *.nc
 
