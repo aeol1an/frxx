@@ -8,8 +8,8 @@ permissions:
   contents: read
 
 env:
-  # Build CPython 3.10-3.13 stable wheels only (skip PyPy and free-threaded builds).
-  CIBW_BUILD: cp310-* cp311-* cp312-* cp313-*
+  # Build CPython 3.10-3.15 stable wheels only (skip PyPy and free-threaded builds).
+  CIBW_BUILD: cp310-* cp311-* cp312-* cp313-* cp314-* cp315-*
   CIBW_SKIP: "*-musllinux*"
 
 jobs:
@@ -131,7 +131,7 @@ jobs:
           persist-credentials: false
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v3.4
+        uses: pypa/cibuildwheel@v4.4.0
         env:
           CIBW_ARCHS_LINUX: ${{ matrix.arch }}
           CIBW_TEST_COMMAND: frxx --help
@@ -176,7 +176,7 @@ jobs:
           arch: x64
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v3.4
+        uses: pypa/cibuildwheel@v4.4.0
         env:
           CIBW_ARCHS_WINDOWS: AMD64
           CIBW_TEST_COMMAND: frxx --help
@@ -201,7 +201,7 @@ jobs:
           persist-credentials: false
 
       - name: Build Apple Silicon (arm64) wheels
-        uses: pypa/cibuildwheel@v3.4
+        uses: pypa/cibuildwheel@v4.4.0
         with:
           output-dir: wheelhouse-arm64
         env:
@@ -209,7 +209,7 @@ jobs:
           CIBW_TEST_COMMAND: frxx --help
 
       - name: Build Intel (x86_64) wheels via cross-compilation
-        uses: pypa/cibuildwheel@v3.4
+        uses: pypa/cibuildwheel@v4.4.0
         with:
           output-dir: wheelhouse-x86_64
         env:
